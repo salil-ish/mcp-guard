@@ -1,0 +1,19 @@
+{
+  "name": "mcp-guard",
+  "version": "0.1.0",
+  "description": "A guard layer that protects agent context from poisoned MCP tool responses.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "vitest": "^2.1.0"
+  }
+}
