@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v3.json
+version: 3
+language: en-US
+inheritance: false
+
+reviews:
+  behavior:
+    profile: assertive
+    path_filters:
+      - "!dist/**"
+      - "!coverage/**"
+      - "!node_modules/**"
+      - "!package-lock.json"
+  auto_review:
+    drafts: false
+    incremental_review: true
+    base_branches:
+      - "^release/.*$"
+  output:
+    summary:
+      placement: description
