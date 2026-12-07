@@ -1,5 +1,7 @@
 name: Release
 
+# A tag push is the only way to publish. workflow_dispatch is a build-only
+# smoke test: it packages the current commit and uploads an artifact.
 on:
   push:
     tags:
@@ -7,20 +9,26 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build and release
+  build:
+    name: Build and package
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -39,6 +47,22 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Verify tagged commit is on main
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
+          echo "Compare status: $STATUS"
+          case "$STATUS" in
+            behind|identical) ;;
+            *)
+              echo "::error::Tag $GITHUB_REF_NAME does not point to a commit on main (compare status: $STATUS)"
+              exit 1
+              ;;
+          esac
 
       - name: Verify tag matches package version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -64,14 +88,255 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Create GitHub Release
+      - name: Record release metadata
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        id: meta
+        run: |
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  publish-npm:
+    name: Publish to GitHub Packages
+    needs: build
+    outputs:
+      sha: ${{ needs.build.outputs.sha }}
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download tarball artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: npm-package
+          path: dist
+
+      - name: Verify tarball matches the release tag
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" \
-            dist/*.tgz \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            --verify-tag
+          TARBALL="$(find dist -maxdepth 1 -name '*.tgz' -print -quit)"
+          if [ -z "$TARBALL" ]; then
+            echo "::error::No tarball found in artifact"
+            exit 1
+          fi
+          PKG_VERSION="$(tar -xOf "$TARBALL" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "Tarball version: $PKG_VERSION"
+          echo "Tag version: $TAG_VERSION"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Tarball version $PKG_VERSION does not match tag $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Verify tag still points at the built commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+          echo "Built SHA: $BUILD_SHA"
+          echo "Tag SHA:  $TAG_SHA"
+          if [ "$TAG_SHA" != "$BUILD_SHA" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME moved after the build"
+            exit 1
+          fi
+
+      - name: Verify built commit is still on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$BUILD_SHA" --jq .status)"
+          echo "Compare status: $STATUS"
+          case "$STATUS" in
+            behind|identical) ;;
+            *)
+              echo "::error::Built commit is no longer on main (compare status: $STATUS)"
+              exit 1
+              ;;
+          esac
+
+      - name: Set up Node.js for GitHub Packages
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: salil-ish
+
+      - name: Check whether the version is already published
+        id: published
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG_VERSION="${GITHUB_REF_NAME#v}"
+          if npm view "@salil-ish/mcp-guard@$PKG_VERSION" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Version $PKG_VERSION is already published; skipping the registry publish."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to GitHub Packages
+        if: steps.published.outputs.exists != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish --ignore-scripts ./dist/*.tgz
+
+  release:
+    name: Create GitHub Release
+    needs: publish-npm
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download tarball artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: npm-package
+          path: dist
+
+      - name: Verify tarball matches the release tag
+        run: |
+          set -euo pipefail
+          TARBALL="$(find dist -maxdepth 1 -name '*.tgz' -print -quit)"
+          if [ -z "$TARBALL" ]; then
+            echo "::error::No tarball found in artifact"
+            exit 1
+          fi
+          PKG_VERSION="$(tar -xOf "$TARBALL" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "Tarball version: $PKG_VERSION"
+          echo "Tag version: $TAG_VERSION"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Tarball version $PKG_VERSION does not match tag $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Verify tag still points at the built commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.publish-npm.outputs.sha }}
+        run: |
+          set -euo pipefail
+          TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+          echo "Built SHA: $BUILD_SHA"
+          echo "Tag SHA:  $TAG_SHA"
+          if [ "$TAG_SHA" != "$BUILD_SHA" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME moved after the build"
+            exit 1
+          fi
+
+      - name: Verify built commit is still on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.publish-npm.outputs.sha }}
+        run: |
+          set -euo pipefail
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$BUILD_SHA" --jq .status)"
+          echo "Compare status: $STATUS"
+          case "$STATUS" in
+            behind|identical) ;;
+            *)
+              echo "::error::Built commit is no longer on main (compare status: $STATUS)"
+              exit 1
+              ;;
+          esac
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.publish-npm.outputs.sha }}
+        run: |
+          set -euo pipefail
+          TARBALL="$(find dist -maxdepth 1 -name '*.tgz' -print -quit)"
+          if [ -z "$TARBALL" ]; then
+            echo "::error::No tarball found in artifact"
+            exit 1
+          fi
+          TARBALL_NAME="$(basename "$TARBALL")"
+          MARKER="<!-- mcp-guard-release: $GITHUB_REF_NAME -->"
+
+          # Skip only a completed release that already contains this exact tarball.
+          # Resume workflow-owned drafts; leave unrelated drafts under maintainer
+          # control. A lookup failure stops the job (fail closed).
+          #
+          # The tag endpoint does not return drafts, so page through the releases
+          # list and match tag_name.
+          RELEASE_JSON=""
+          PAGE=1
+          while :; do
+            PAGE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$PAGE")" || exit 1
+            MATCH="$(printf '%s' "$PAGE_JSON" | jq -c --arg tag "$GITHUB_REF_NAME" \
+              '.[] | select(.tag_name == $tag) | {draft: .draft, body: (.body // ""), assets: [.assets[].name]}' | head -n 1)"
+            if [ -n "$MATCH" ]; then
+              RELEASE_JSON="$MATCH"
+              break
+            fi
+            COUNT="$(printf '%s' "$PAGE_JSON" | jq 'length')"
+            if [ "$COUNT" -eq 0 ]; then
+              break
+            fi
+            PAGE=$((PAGE + 1))
+            if [ "$PAGE" -gt 100 ]; then
+              echo "::error::Release lookup exceeded 100 pages; refusing to guess"
+              exit 1
+            fi
+          done
+
+          if [ -z "$RELEASE_JSON" ]; then
+            echo "Release $GITHUB_REF_NAME not found; creating a workflow-owned draft."
+            NOTES="$(printf 'Automated release for %s.\n\nCommit: %s\nArtifact: %s\n\n%s' \
+              "$GITHUB_REF_NAME" "$BUILD_SHA" "$TARBALL_NAME" "$MARKER")"
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              "$TARBALL" \
+              --title "$GITHUB_REF_NAME" \
+              --notes "$NOTES" \
+              --draft \
+              --verify-tag
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+            exit 0
+          fi
+
+          IS_DRAFT="$(printf '%s' "$RELEASE_JSON" | jq -r '.draft')"
+          BODY="$(printf '%s' "$RELEASE_JSON" | jq -r '.body // ""')"
+          ASSETS="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[]?')"
+          echo "Release state: draft=$IS_DRAFT"
+          echo "Assets: $(printf '%s\n' "$ASSETS" | paste -sd, -)"
+
+          if [ "$IS_DRAFT" = "false" ] && printf '%s\n' "$ASSETS" | grep -Fxq "$TARBALL_NAME"; then
+            echo "Release $GITHUB_REF_NAME is completed and contains $TARBALL_NAME; skipping."
+            exit 0
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            if ! printf '%s' "$BODY" | grep -Fq "$MARKER"; then
+              echo "::error::Release $GITHUB_REF_NAME is a draft but not marked as workflow-owned; leaving it for maintainer review."
+              exit 1
+            fi
+            echo "Resuming workflow-owned draft $GITHUB_REF_NAME."
+          else
+            echo "Release $GITHUB_REF_NAME exists but is missing $TARBALL_NAME; uploading it."
+          fi
+
+          if ! printf '%s\n' "$ASSETS" | grep -Fxq "$TARBALL_NAME"; then
+            gh release upload "$GITHUB_REF_NAME" "$TARBALL" --repo "$GITHUB_REPOSITORY"
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+            echo "Published draft release $GITHUB_REF_NAME."
+          fi
