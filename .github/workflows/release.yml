@@ -149,6 +149,22 @@ jobs:
             exit 1
           fi
 
+      - name: Verify built commit is still on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$BUILD_SHA" --jq .status)"
+          echo "Compare status: $STATUS"
+          case "$STATUS" in
+            behind|identical) ;;
+            *)
+              echo "::error::Built commit is no longer on main (compare status: $STATUS)"
+              exit 1
+              ;;
+          esac
+
       - name: Set up Node.js for GitHub Packages
         uses: actions/setup-node@v7
         with:
@@ -222,6 +238,22 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME moved after the build"
             exit 1
           fi
+
+      - name: Verify built commit is still on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.publish-npm.outputs.sha }}
+        run: |
+          set -euo pipefail
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$BUILD_SHA" --jq .status)"
+          echo "Compare status: $STATUS"
+          case "$STATUS" in
+            behind|identical) ;;
+            *)
+              echo "::error::Built commit is no longer on main (compare status: $STATUS)"
+              exit 1
+              ;;
+          esac
 
       - name: Create GitHub Release
         env:
