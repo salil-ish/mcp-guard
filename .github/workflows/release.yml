@@ -237,8 +237,29 @@ jobs:
 
           # Skip only a completed release that already contains this exact tarball.
           # Drafts and releases missing the tarball are resumed instead.
-          RELEASE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
-            --jq '{draft: .draft, assets: [.assets[].name]}' 2>/dev/null)" || RELEASE_JSON=""
+          #
+          # The tag endpoint does not return drafts, so page through the releases
+          # list and match tag_name. A lookup failure stops the job (fail closed).
+          RELEASE_JSON=""
+          PAGE=1
+          while :; do
+            PAGE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$PAGE")" || exit 1
+            MATCH="$(printf '%s' "$PAGE_JSON" | jq -c --arg tag "$GITHUB_REF_NAME" \
+              '.[] | select(.tag_name == $tag) | {draft: .draft, assets: [.assets[].name]}' | head -n 1)"
+            if [ -n "$MATCH" ]; then
+              RELEASE_JSON="$MATCH"
+              break
+            fi
+            COUNT="$(printf '%s' "$PAGE_JSON" | jq 'length')"
+            if [ "$COUNT" -eq 0 ]; then
+              break
+            fi
+            PAGE=$((PAGE + 1))
+            if [ "$PAGE" -gt 100 ]; then
+              echo "::error::Release lookup exceeded 100 pages; refusing to guess"
+              exit 1
+            fi
+          done
 
           if [ -z "$RELEASE_JSON" ]; then
             echo "Release $GITHUB_REF_NAME not found; creating it."
