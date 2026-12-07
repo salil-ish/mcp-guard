@@ -35,6 +35,8 @@ The tag must match `package.json` (for example, `v0.1.0`) and point to a commit 
 
 You can also run a build-only smoke test manually (Actions → Release → Run workflow). It packages the current commit and uploads the tarball as an artifact, but does not publish or create a release.
 
+The registry publish runs before the GitHub Release, and both steps skip work that already exists, so re-running a release after a partial failure completes the missing side. Treat release tags as immutable: the workflow checks the tag SHA before each write, but a tag moved in the same instant as a write is outside the workflow's control. Add a repository ruleset that blocks tag updates to close that window.
+
 ## Usage
 
 ```ts
