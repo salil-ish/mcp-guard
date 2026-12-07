@@ -228,13 +228,50 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists; skipping creation."
+          TARBALL="$(find dist -maxdepth 1 -name '*.tgz' -print -quit)"
+          if [ -z "$TARBALL" ]; then
+            echo "::error::No tarball found in artifact"
+            exit 1
+          fi
+          TARBALL_NAME="$(basename "$TARBALL")"
+
+          # Skip only a completed release that already contains this exact tarball.
+          # Drafts and releases missing the tarball are resumed instead.
+          RELEASE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            --jq '{draft: .draft, assets: [.assets[].name]}' 2>/dev/null)" || RELEASE_JSON=""
+
+          if [ -z "$RELEASE_JSON" ]; then
+            echo "Release $GITHUB_REF_NAME not found; creating it."
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              "$TARBALL" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            dist/*.tgz \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            --verify-tag
+
+          IS_DRAFT="$(printf '%s' "$RELEASE_JSON" | jq -r '.draft')"
+          ASSETS="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[]?')"
+          echo "Release state: draft=$IS_DRAFT"
+          echo "Assets: $(printf '%s\n' "$ASSETS" | paste -sd, -)"
+
+          if [ "$IS_DRAFT" = "false" ] && printf '%s\n' "$ASSETS" | grep -Fxq "$TARBALL_NAME"; then
+            echo "Release $GITHUB_REF_NAME is completed and contains $TARBALL_NAME; skipping."
+            exit 0
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "Release $GITHUB_REF_NAME is a draft; resuming it."
+          else
+            echo "Release $GITHUB_REF_NAME exists but is missing $TARBALL_NAME; uploading it."
+          fi
+
+          if ! printf '%s\n' "$ASSETS" | grep -Fxq "$TARBALL_NAME"; then
+            gh release upload "$GITHUB_REF_NAME" "$TARBALL" --repo "$GITHUB_REPOSITORY"
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+            echo "Published draft release $GITHUB_REF_NAME."
+          fi
