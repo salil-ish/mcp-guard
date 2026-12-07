@@ -258,6 +258,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ needs.publish-npm.outputs.sha }}
         run: |
           set -euo pipefail
           TARBALL="$(find dist -maxdepth 1 -name '*.tgz' -print -quit)"
@@ -266,18 +267,20 @@ jobs:
             exit 1
           fi
           TARBALL_NAME="$(basename "$TARBALL")"
+          MARKER="<!-- mcp-guard-release: $GITHUB_REF_NAME -->"
 
           # Skip only a completed release that already contains this exact tarball.
-          # Drafts and releases missing the tarball are resumed instead.
+          # Resume workflow-owned drafts; leave unrelated drafts under maintainer
+          # control. A lookup failure stops the job (fail closed).
           #
           # The tag endpoint does not return drafts, so page through the releases
-          # list and match tag_name. A lookup failure stops the job (fail closed).
+          # list and match tag_name.
           RELEASE_JSON=""
           PAGE=1
           while :; do
             PAGE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$PAGE")" || exit 1
             MATCH="$(printf '%s' "$PAGE_JSON" | jq -c --arg tag "$GITHUB_REF_NAME" \
-              '.[] | select(.tag_name == $tag) | {draft: .draft, assets: [.assets[].name]}' | head -n 1)"
+              '.[] | select(.tag_name == $tag) | {draft: .draft, body: (.body // ""), assets: [.assets[].name]}' | head -n 1)"
             if [ -n "$MATCH" ]; then
               RELEASE_JSON="$MATCH"
               break
@@ -294,17 +297,22 @@ jobs:
           done
 
           if [ -z "$RELEASE_JSON" ]; then
-            echo "Release $GITHUB_REF_NAME not found; creating it."
+            echo "Release $GITHUB_REF_NAME not found; creating a workflow-owned draft."
+            NOTES="$(printf 'Automated release for %s.\n\nCommit: %s\nArtifact: %s\n\n%s' \
+              "$GITHUB_REF_NAME" "$BUILD_SHA" "$TARBALL_NAME" "$MARKER")"
             gh release create "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               "$TARBALL" \
               --title "$GITHUB_REF_NAME" \
-              --generate-notes \
+              --notes "$NOTES" \
+              --draft \
               --verify-tag
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
             exit 0
           fi
 
           IS_DRAFT="$(printf '%s' "$RELEASE_JSON" | jq -r '.draft')"
+          BODY="$(printf '%s' "$RELEASE_JSON" | jq -r '.body // ""')"
           ASSETS="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[]?')"
           echo "Release state: draft=$IS_DRAFT"
           echo "Assets: $(printf '%s\n' "$ASSETS" | paste -sd, -)"
@@ -315,7 +323,11 @@ jobs:
           fi
 
           if [ "$IS_DRAFT" = "true" ]; then
-            echo "Release $GITHUB_REF_NAME is a draft; resuming it."
+            if ! printf '%s' "$BODY" | grep -Fq "$MARKER"; then
+              echo "::error::Release $GITHUB_REF_NAME is a draft but not marked as workflow-owned; leaving it for maintainer review."
+              exit 1
+            fi
+            echo "Resuming workflow-owned draft $GITHUB_REF_NAME."
           else
             echo "Release $GITHUB_REF_NAME exists but is missing $TARBALL_NAME; uploading it."
           fi
