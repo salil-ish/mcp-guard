@@ -1,5 +1,5 @@
 {
-  "name": "mcp-guard",
+  "name": "@salil-ish/mcp-guard",
   "version": "0.1.0",
   "description": "A guard layer that protects agent context from poisoned MCP tool responses.",
   "license": "MIT",

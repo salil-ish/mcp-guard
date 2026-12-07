@@ -19,17 +19,26 @@ npm test
 
 ### Release a version
 
+Push a tag to cut a release:
+
 ```bash
 npm version patch   # or minor / major
 git push --follow-tags
 ```
 
-The tag must match `package.json` (for example, `v0.1.0`). The release workflow re-runs the checks, packs the npm tarball, and creates a GitHub Release with the tarball attached.
+The tag must match `package.json` (for example, `v0.1.0`) and point to a commit on `main`. On a tag push, the release workflow:
+
+1. runs the full checks on the tagged commit,
+2. verifies the tag is on `main` and matches `package.json`,
+3. publishes `@salil-ish/mcp-guard` to GitHub Packages, and
+4. creates a GitHub Release with the npm tarball attached.
+
+You can also run a build-only smoke test manually (Actions → Release → Run workflow). It packages the current commit and uploads the tarball as an artifact, but does not publish or create a release.
 
 ## Usage
 
 ```ts
-import { Guard } from "mcp-guard";
+import { Guard } from "@salil-ish/mcp-guard";
 
 const guard = new Guard();
 const verdict = guard.inspect(toolResponse);
@@ -60,8 +69,13 @@ mcp-guard is a heuristic guard, not a proof of safety. Encoded payloads, novel p
 
 ## CI/CD and PR review
 
-- **CI** — `.github/workflows/ci.yml` runs on every push to `main` and every pull request: `npm ci`, type-check, build, and the test suite with coverage on Node 22 and 24.
-- **Release** — `.github/workflows/release.yml` runs when a `v*` tag is pushed (or manually). It re-runs the checks, verifies the tag matches `package.json`, packs the tarball, and creates a GitHub Release with the tarball attached.
+- **CI** — `.github/workflows/ci.yml` runs on every push to `main` and every pull request: `npm ci`, type-check, build, and the test suite with coverage on Node 20, 22, and 24.
+- **Release** — `.github/workflows/release.yml` runs on a `v*` tag push. The read-only build job runs the checks, verifies the tag is on `main` and matches `package.json`, and packs the tarball. Separate jobs then publish the tarball to GitHub Packages and create a GitHub Release. Manual dispatch runs the build and packaging only (a smoke test); it never publishes.
+- **Package** — the package is published to GitHub Packages as `@salil-ish/mcp-guard`. The unscoped `mcp-guard` name is already taken on npm, so the scoped name is used. To install, point the `@salil-ish` scope at GitHub Packages and authenticate with a token:
+  ```
+  @salil-ish:registry=https://npm.pkg.github.com/
+  //npm.pkg.github.com/:_authToken=${NPM_TOKEN}
+  ```
 - **PR review** — CodeRabbit reviews pull requests. Install the CodeRabbit GitHub App (<https://github.com/apps/coderabbitai>), select this repository, and review `.coderabbit.yaml` to tune the profile and file filters.
 
 Dependabot keeps npm and GitHub Actions dependencies current.
