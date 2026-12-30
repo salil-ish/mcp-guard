@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug in ShieldMCP proxy, CLI, security engine, sandbox, or IDE extension
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - packages/mcp-proxy
+        - packages/cli
+        - packages/shared-types
+        - packages/ide-extension
+        - services/security-engine (API / Tier 0)
+        - services/security-engine (Tier 1/2 / RAG)
+        - services/sandbox-runner
+        - rules / benchmarks
+        - CI/CD
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps (Synthetic Data Only)
+      description: Minimal steps to reproduce. Do NOT paste real secrets or tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: >-
+        OS, Node/Python/Docker version, ShieldMCP version,
+        and client (Cursor/Claude Code/Codex)

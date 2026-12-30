@@ -26,15 +26,15 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
+          package-manager-cache: false
 
       - name: Install dependencies
         run: npm ci
@@ -81,7 +81,7 @@ jobs:
         run: npm pack --pack-destination dist
 
       - name: Upload tarball artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-package
           path: dist/*.tgz
@@ -108,12 +108,12 @@ jobs:
       packages: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download tarball artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-package
           path: dist
@@ -126,7 +126,10 @@ jobs:
             echo "::error::No tarball found in artifact"
             exit 1
           fi
-          PKG_VERSION="$(tar -xOf "$TARBALL" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+          PKG_VERSION="$(
+            tar -xOf "$TARBALL" package/package.json \
+              | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version"
+          )"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           echo "Tarball version: $PKG_VERSION"
           echo "Tag version: $TAG_VERSION"
@@ -166,11 +169,12 @@ jobs:
           esac
 
       - name: Set up Node.js for GitHub Packages
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           registry-url: https://npm.pkg.github.com
           scope: salil-ish
+          package-manager-cache: false
 
       - name: Check whether the version is already published
         id: published
@@ -203,7 +207,7 @@ jobs:
       contents: write
     steps:
       - name: Download tarball artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-package
           path: dist
@@ -216,7 +220,10 @@ jobs:
             echo "::error::No tarball found in artifact"
             exit 1
           fi
-          PKG_VERSION="$(tar -xOf "$TARBALL" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+          PKG_VERSION="$(
+            tar -xOf "$TARBALL" package/package.json \
+              | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version"
+          )"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           echo "Tarball version: $PKG_VERSION"
           echo "Tag version: $TAG_VERSION"
@@ -280,7 +287,8 @@ jobs:
           while :; do
             PAGE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$PAGE")" || exit 1
             MATCH="$(printf '%s' "$PAGE_JSON" | jq -c --arg tag "$GITHUB_REF_NAME" \
-              '.[] | select(.tag_name == $tag) | {draft: .draft, body: (.body // ""), assets: [.assets[].name]}' | head -n 1)"
+              '.[] | select(.tag_name == $tag) | {draft: .draft, body: (.body // ""), assets: [.assets[].name]}' \
+              | head -n 1)"
             if [ -n "$MATCH" ]; then
               RELEASE_JSON="$MATCH"
               break
@@ -324,7 +332,8 @@ jobs:
 
           if [ "$IS_DRAFT" = "true" ]; then
             if ! printf '%s' "$BODY" | grep -Fq "$MARKER"; then
-              echo "::error::Release $GITHUB_REF_NAME is a draft but not marked as workflow-owned; leaving it for maintainer review."
+              echo "::error::Release $GITHUB_REF_NAME is an unrelated draft;" \
+                "leaving it for maintainer review."
               exit 1
             fi
             echo "Resuming workflow-owned draft $GITHUB_REF_NAME."
