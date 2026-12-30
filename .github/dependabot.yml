@@ -1,16 +1,72 @@
 version: 2
 
 updates:
-  - package-ecosystem: npm
-    directory: /
+  - package-ecosystem: "npm"
+    directory: "/"
     schedule:
-      interval: weekly
+      interval: "weekly"
+      day: "monday"
     open-pull-requests-limit: 5
     groups:
       development-dependencies:
-        dependency-type: development
+        dependency-type: "development"
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(deps)"
 
-  - package-ecosystem: github-actions
-    directory: /
+  - package-ecosystem: "github-actions"
+    directory: "/"
     schedule:
-      interval: weekly
+      interval: "weekly"
+      day: "monday"
+    groups:
+      actions:
+        patterns:
+          - "*"
+    labels:
+      - "area:ci-cd"
+      - "dependencies"
+    commit-message:
+      prefix: "ci"
+
+  # Uncomment once Week 1 monorepo services are scaffolded:
+  # - package-ecosystem: "pip"
+  #   directory: "/services/security-engine"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #   labels:
+  #     - "track:security-engine"
+  #     - "dependencies"
+  #   commit-message:
+  #     prefix: "chore(deps-py)"
+  #
+  # - package-ecosystem: "pip"
+  #   directory: "/services/sandbox-runner"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #   labels:
+  #     - "track:sandbox-ide"
+  #     - "dependencies"
+  #   commit-message:
+  #     prefix: "chore(deps-sandbox)"
+  #
+  # - package-ecosystem: "docker"
+  #   directory: "/services/security-engine"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #   labels:
+  #     - "track:security-engine"
+  #     - "dependencies"
+  #
+  # - package-ecosystem: "docker"
+  #   directory: "/services/sandbox-runner"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #   labels:
+  #     - "track:sandbox-ide"
+  #     - "dependencies"

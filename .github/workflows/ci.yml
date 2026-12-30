@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["main"]
   pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -13,9 +14,124 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.12"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+
 jobs:
+  detect:
+    name: Detect Workspace Components
+    runs-on: ubuntu-latest
+    outputs:
+      has_npm_pkg: ${{ steps.scan.outputs.has_npm_pkg }}
+      has_pnpm_ws: ${{ steps.scan.outputs.has_pnpm_ws }}
+      has_py: ${{ steps.scan.outputs.has_py }}
+      has_py_tests: ${{ steps.scan.outputs.has_py_tests }}
+      has_rules: ${{ steps.scan.outputs.has_rules }}
+      has_benchmarks: ${{ steps.scan.outputs.has_benchmarks }}
+      has_docker: ${{ steps.scan.outputs.has_docker }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect active repository targets
+        id: scan
+        run: |
+          has_pnpm_ws="false"
+          if [ -f "package.json" ] && [ -f "pnpm-workspace.yaml" ]; then
+            has_pnpm_ws="true"
+          fi
+
+          has_npm_pkg="false"
+          if [ "${has_pnpm_ws}" = "false" ] && [ -f "package.json" ] && [ -f "package-lock.json" ]; then
+            has_npm_pkg="true"
+          fi
+
+          has_py="false"
+          if find services -maxdepth 3 -name '*.py' -print -quit 2>/dev/null | grep -q .; then
+            has_py="true"
+          fi
+
+          has_py_tests="false"
+          if find services -maxdepth 4 -type f \
+            \( -name 'test_*.py' -o -name '*_test.py' \) \
+            -print -quit 2>/dev/null | grep -q .; then
+            has_py_tests="true"
+          fi
+
+          has_rules="false"
+          if find rules/semgrep -type f \
+            \( -name '*.yml' -o -name '*.yaml' \) \
+            -print -quit 2>/dev/null | grep -q .; then
+            has_rules="true"
+          fi
+
+          has_benchmarks="false"
+          if [ -d "benchmarks/eval-runner" ] && find benchmarks/eval-runner -type f \
+            \( -name '*.py' -o -name '*.ts' \) \
+            -print -quit 2>/dev/null | grep -q .; then
+            has_benchmarks="true"
+          fi
+
+          has_docker="false"
+          if find . -maxdepth 3 -name 'Dockerfile' -not -path './.git/*' \
+            -print -quit 2>/dev/null | grep -q .; then
+            has_docker="true"
+          fi
+
+          {
+            echo "has_npm_pkg=${has_npm_pkg}"
+            echo "has_pnpm_ws=${has_pnpm_ws}"
+            echo "has_py=${has_py}"
+            echo "has_py_tests=${has_py_tests}"
+            echo "has_rules=${has_rules}"
+            echo "has_benchmarks=${has_benchmarks}"
+            echo "has_docker=${has_docker}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Detected: npm_pkg=${has_npm_pkg} pnpm_ws=${has_pnpm_ws} py=${has_py}" \
+            "py_tests=${has_py_tests} rules=${has_rules}" \
+            "benchmarks=${has_benchmarks} docker=${has_docker}"
+
+  workflow-lint:
+    name: Workflow & YAML Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install actionlint (checksum verified)
+        run: |
+          url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "${url}" -o /tmp/actionlint.tar.gz
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
+          rm -f /tmp/actionlint /tmp/actionlint.tar.gz
+
+      - name: Run actionlint
+        run: actionlint -color
+
+      - name: Run yamllint
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir "yamllint==1.37.1"
+          yamllint -c .yamllint.yml .
+
   test:
     name: test (node ${{ matrix.node }})
+    needs: detect
+    if: needs.detect.outputs.has_npm_pkg == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -23,14 +139,16 @@ jobs:
       matrix:
         node: [20, 22, 24]
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-          cache: npm
+          cache: "npm"
 
       - name: Install dependencies
         run: npm ci
@@ -46,9 +164,186 @@ jobs:
 
       - name: Upload coverage artifact
         if: matrix.node == 24
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: coverage/
           if-no-files-found: error
           retention-days: 7
+
+  typescript:
+    name: TypeScript Workspace (pnpm / Turbo)
+    needs: detect
+    if: needs.detect.outputs.has_pnpm_ws == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: |
+          if [ -f "pnpm-lock.yaml" ]; then
+            pnpm install --frozen-lockfile
+          else
+            echo "::warning::pnpm-lock.yaml missing; falling back to non-frozen install"
+            pnpm install --no-frozen-lockfile
+          fi
+
+      - name: Run workspace checks
+        run: |
+          for script in lint typecheck test build; do
+            has_script="$(node -e "
+              const p = require('./package.json');
+              console.log(Boolean(p.scripts && p.scripts['${script}']));
+            ")"
+            if [ "${has_script}" = "true" ]; then
+              echo "::group::pnpm run ${script}"
+              pnpm run "${script}"
+              echo "::endgroup::"
+            else
+              echo "Skipping missing root script: ${script}"
+            fi
+          done
+
+  python-engine:
+    name: Python Services (Ruff, Pytest)
+    needs: detect
+    if: needs.detect.outputs.has_py == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install lint and test tools
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir ruff pytest mypy
+
+      - name: Run ruff lint & format check
+        run: |
+          ruff check services
+          ruff format --check services
+
+      - name: Install service dependencies and run pytest
+        if: needs.detect.outputs.has_py_tests == 'true'
+        run: |
+          for svc in services/security-engine services/sandbox-runner services/red-team-agent; do
+            if [ -f "${svc}/requirements.txt" ]; then
+              echo "::group::Install ${svc}/requirements.txt"
+              python -m pip install --disable-pip-version-check --no-cache-dir -r "${svc}/requirements.txt"
+              echo "::endgroup::"
+            fi
+            if [ -d "${svc}/tests" ]; then
+              echo "::group::pytest ${svc}/tests"
+              pytest "${svc}/tests"
+              echo "::endgroup::"
+            fi
+          done
+
+  rules-validate:
+    name: Validate Detection Rules & Dockerfiles
+    needs: detect
+    if: needs.detect.outputs.has_rules == 'true' || needs.detect.outputs.has_docker == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Validate Semgrep rules
+        if: needs.detect.outputs.has_rules == 'true'
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir semgrep
+          semgrep --validate --config rules/semgrep
+
+      - name: Lint Dockerfiles with hadolint
+        if: needs.detect.outputs.has_docker == 'true'
+        run: |
+          mapfile -t dockerfiles < <(find . -maxdepth 3 -name 'Dockerfile' -not -path './.git/*' | sort)
+          for df in "${dockerfiles[@]}"; do
+            echo "::group::hadolint ${df}"
+            docker run --rm -i hadolint/hadolint:v2.12.0 < "${df}"
+            echo "::endgroup::"
+          done
+
+  benchmark-gates:
+    name: Quality Gates (Recall / FPR / Latency / Cost)
+    needs: detect
+    if: needs.detect.outputs.has_benchmarks == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run eval-runner quality gates
+        run: |
+          if [ -f "benchmarks/eval-runner/requirements.txt" ]; then
+            python -m pip install --disable-pip-version-check --no-cache-dir -r benchmarks/eval-runner/requirements.txt
+          fi
+          if [ -f "benchmarks/eval-runner/run.py" ]; then
+            python benchmarks/eval-runner/run.py --ci-gates
+          else
+            echo "benchmarks/eval-runner/run.py not added yet; skipping gate execution."
+          fi
+
+  ci-status:
+    name: CI Status Gate
+    if: always()
+    needs:
+      - detect
+      - workflow-lint
+      - test
+      - typescript
+      - python-engine
+      - rules-validate
+      - benchmark-gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate job outcomes
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS_JSON"])
+          failed = []
+          for name, info in needs.items():
+              result = info.get("result")
+              print(f"{name}: {result}")
+              if result not in ("success", "skipped"):
+                  failed.append(f"{name}={result}")
+          if failed:
+              print("CI failed:", ", ".join(failed), file=sys.stderr)
+              sys.exit(1)
+          print("All required CI jobs succeeded or were cleanly skipped.")
+          EOF

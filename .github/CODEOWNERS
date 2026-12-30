@@ -1,0 +1,23 @@
+# ShieldMCP Code Owners
+
+# Track A — TypeScript (MCP Proxy, CLI, Shared Contracts) — Kushagra Shukla
+/packages/mcp-proxy/                    @Kushagra-923
+/packages/cli/                          @Kushagra-923
+/packages/shared-types/                 @Kushagra-923
+
+# Track B — Python / AppSec (API, Static Analysis, Rules) — Pranjay Srivastava
+/services/security-engine/app/api/      @PranjaySrivastava
+/services/security-engine/app/static/   @PranjaySrivastava
+/rules/                                 @PranjaySrivastava
+
+# Track C — AI Engineering / Systems (LLM Router, RAG) — Salil Rath
+/services/security-engine/app/core/     @salil-ish
+/services/security-engine/app/rag/      @salil-ish
+
+# Track D — Product / DevOps (Sandbox, IDE, Benchmarks, CI/CD) — Yajas Pahuja
+/packages/ide-extension/                @yajas360
+/services/sandbox-runner/               @yajas360
+/benchmarks/                            @yajas360
+/apps/dashboard/                        @yajas360
+/.github/                               @yajas360
+/.coderabbit.yaml                       @yajas360

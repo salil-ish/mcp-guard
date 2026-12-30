@@ -1,0 +1,6 @@
+# zizmor configuration for ShieldMCP GitHub Actions security audits.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin

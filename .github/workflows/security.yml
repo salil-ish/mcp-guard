@@ -1,0 +1,197 @@
+name: Security
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    # Weekly Monday 03:00 UTC supply-chain & SAST rescan
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  OSV_SCANNER_VERSION: "2.8.1"
+  OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+  ZIZMOR_VERSION: "1.34.0"
+  ZIZMOR_SHA256: "00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+
+jobs:
+  gitleaks:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks (checksum verified)
+        run: |
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "${url}" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+
+      - name: Run gitleaks
+        run: gitleaks detect --source . --config .gitleaks.toml --redact --verbose
+
+  zizmor:
+    name: GitHub Actions Audit (Zizmor)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor (checksum verified)
+        run: |
+          url="https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "${url}" -o /tmp/zizmor.tar.gz
+          echo "${ZIZMOR_SHA256}  /tmp/zizmor.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/zizmor.tar.gz -C /tmp zizmor
+          sudo install -m 0755 /tmp/zizmor /usr/local/bin/zizmor
+          rm -f /tmp/zizmor /tmp/zizmor.tar.gz
+
+      - name: Run zizmor
+        run: zizmor --offline --config .github/zizmor.yml .github/workflows
+
+  osv-scanner:
+    name: Dependency Audit (OSV-Scanner)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for supported lockfiles or manifests
+        id: check
+        run: |
+          if find . -maxdepth 4 \( \
+            -name 'pnpm-lock.yaml' -o \
+            -name 'package-lock.json' -o \
+            -name 'yarn.lock' -o \
+            -name 'requirements.txt' -o \
+            -name 'poetry.lock' -o \
+            -name 'uv.lock' \
+          \) -not -path './.git/*' -print -quit | grep -q .; then
+            echo "has_manifests=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_manifests=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Install osv-scanner (checksum verified)
+        if: steps.check.outputs.has_manifests == 'true'
+        run: |
+          url="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          curl -fsSL "${url}" -o /tmp/osv-scanner
+          echo "${OSV_SCANNER_SHA256}  /tmp/osv-scanner" | sha256sum -c -
+          sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+          rm -f /tmp/osv-scanner
+
+      - name: Run osv-scanner
+        if: steps.check.outputs.has_manifests == 'true'
+        run: osv-scanner scan source --recursive .
+
+  semgrep:
+    name: SAST (Semgrep OSS)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Semgrep on source files
+        run: |
+          configs=(--config p/default)
+          if find rules/semgrep -type f \( -name '*.yml' -o -name '*.yaml' \) \
+            -print -quit 2>/dev/null | grep -q .; then
+            configs+=(--config rules/semgrep)
+          fi
+          if find . -maxdepth 5 -type f \
+            \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.mjs' -o -name '*.py' \) \
+            -not -path './.git/*' -not -path './benchmarks/attack-corpus/*' \
+            -print -quit | grep -q .; then
+            python -m pip install --disable-pip-version-check --no-cache-dir semgrep
+            semgrep scan --error --metrics=off "${configs[@]}" --exclude benchmarks/attack-corpus .
+          else
+            echo "No application source files yet; skipping Semgrep scan."
+          fi
+
+  codeql-detect:
+    name: Detect CodeQL Languages
+    runs-on: ubuntu-latest
+    outputs:
+      languages: ${{ steps.langs.outputs.languages }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build CodeQL language matrix
+        id: langs
+        run: |
+          langs='["actions"]'
+          if find . -maxdepth 5 -type f \
+            \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.mjs' \) \
+            -not -path './.git/*' -not -path './benchmarks/attack-corpus/*' \
+            -print -quit | grep -q .; then
+            langs="$(python3 -c \
+              "import json; x=json.loads('${langs}'); x.append('javascript-typescript'); print(json.dumps(x))")"
+          fi
+          if find . -maxdepth 5 -type f -name '*.py' \
+            -not -path './.git/*' -not -path './benchmarks/attack-corpus/*' \
+            -print -quit | grep -q .; then
+            langs="$(python3 -c \
+              "import json; x=json.loads('${langs}'); x.append('python'); print(json.dumps(x))")"
+          fi
+          echo "languages=${langs}" >> "${GITHUB_OUTPUT}"
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    needs: codeql-detect
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.codeql-detect.outputs.languages) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          category: "/language:${{ matrix.language }}"

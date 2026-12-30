@@ -1,0 +1,22 @@
+# Gitleaks configuration for ShieldMCP.
+# Extends built-in rules while allowlisting synthetic attack-corpus fixtures
+# and documented placeholder values only.
+
+title = "ShieldMCP Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic attack-corpus fixtures and unit-test dummy credentials"
+paths = [
+  '''^benchmarks/attack-corpus/''',
+  '''\.gitleaks\.toml$''',
+]
+regexes = [
+  '''(?i)(example|dummy|synthetic|placeholder|fake)[_-]?(key|token|secret|password)''',
+  '''sk-ant-api03-TEST_PLACEHOLDER''',
+  '''ghp_000000000000000000000000000000000000''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY''',
+]

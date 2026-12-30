@@ -1,0 +1,34 @@
+name: Detection Rule / False Positive
+description: Propose a new rule, MCP signature, or report a false positive/negative
+labels: ["area:rules", "security"]
+body:
+  - type: dropdown
+    id: type
+    attributes:
+      label: Request Type
+      options:
+        - New detection rule (Semgrep / AST / Gitleaks / MCP)
+        - False positive
+        - False negative (synthetic example only)
+    validations:
+      required: true
+  - type: input
+    id: rule_id
+    attributes:
+      label: Rule ID / CWE (if applicable)
+      placeholder: "e.g., TS_SQL_INJECTION / CWE-89"
+  - type: textarea
+    id: sample
+    attributes:
+      label: Minimal Synthetic Sample
+      description: Provide a safe, synthetic snippet illustrating the pattern. No real credentials or live exploits.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Decision & Severity
+      placeholder: "e.g., BLOCK (HIGH) / ALLOW (benign control)"
+    validations:
+      required: true
