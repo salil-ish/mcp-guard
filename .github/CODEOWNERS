@@ -1,25 +1,23 @@
 # ShieldMCP Code Owners
-# Replace placeholder handles with real GitHub usernames and uncomment each line
-# once the team repository is created on GitHub.
 
 # Track A — TypeScript (MCP Proxy, CLI, Shared Contracts) — Kushagra Shukla
-# /packages/mcp-proxy/      @KUSHAGRA_GITHUB_HANDLE
-# /packages/cli/            @KUSHAGRA_GITHUB_HANDLE
-# /packages/shared-types/   @KUSHAGRA_GITHUB_HANDLE
+/packages/mcp-proxy/                    @Kushagra-923
+/packages/cli/                          @Kushagra-923
+/packages/shared-types/                 @Kushagra-923
 
 # Track B — Python / AppSec (API, Static Analysis, Rules) — Pranjay Srivastava
-# /services/security-engine/app/api/      @PRANJAY_GITHUB_HANDLE
-# /services/security-engine/app/static/   @PRANJAY_GITHUB_HANDLE
-# /rules/                                 @PRANJAY_GITHUB_HANDLE
+/services/security-engine/app/api/      @PranjaySrivastava
+/services/security-engine/app/static/   @PranjaySrivastava
+/rules/                                 @PranjaySrivastava
 
 # Track C — AI Engineering / Systems (LLM Router, RAG) — Salil Rath
-# /services/security-engine/app/core/   @SALIL_GITHUB_HANDLE
-# /services/security-engine/app/rag/    @SALIL_GITHUB_HANDLE
+/services/security-engine/app/core/     @salil-ish
+/services/security-engine/app/rag/      @salil-ish
 
 # Track D — Product / DevOps (Sandbox, IDE, Benchmarks, CI/CD) — Yajas Pahuja
-# /packages/ide-extension/    @YAJAS_GITHUB_HANDLE
-# /services/sandbox-runner/   @YAJAS_GITHUB_HANDLE
-# /benchmarks/                @YAJAS_GITHUB_HANDLE
-# /apps/dashboard/            @YAJAS_GITHUB_HANDLE
-# /.github/                   @YAJAS_GITHUB_HANDLE
-# /.coderabbit.yaml           @YAJAS_GITHUB_HANDLE
+/packages/ide-extension/                @yajas360
+/services/sandbox-runner/               @yajas360
+/benchmarks/                            @yajas360
+/apps/dashboard/                        @yajas360
+/.github/                               @yajas360
+/.coderabbit.yaml                       @yajas360
