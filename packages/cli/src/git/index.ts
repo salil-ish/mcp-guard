@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { git, records } from "./process.js";
+import { git, records, writeBlob } from "./process.js";
 
 const prefix = "refs/shieldmcp/cp-";
 const idPattern = /^\d{13}-[a-f0-9]{32}$/;
@@ -237,13 +237,12 @@ export async function rollback(cwd: string, id: string, retention: number, confi
           await unlink(destination);
           continue;
         }
-        const contents = await git(repo.root, ["cat-file", "blob", entry.oid]);
         if (!sameFile(before, await fileStat(repo.root, path))) throw new Error("Worktree changed during rollback");
         await mkdir(dirname(destination), { recursive: true });
         const mode = Number(before?.mode ?? 0o100644n) & 0o666;
         const replacement = join(dirname(destination), `.shieldmcp-${randomUUID()}.tmp`);
         try {
-          await writeFile(replacement, contents, { flag: "wx", mode: entry.mode === "100755" ? mode | 0o111 : mode });
+          await writeBlob(repo.root, entry.oid, replacement, entry.mode === "100755" ? mode | 0o111 : mode);
           if (!sameFile(before, await fileStat(repo.root, path))) throw new Error("Worktree changed during rollback");
           if (before) await rename(replacement, destination);
           else await link(replacement, destination);

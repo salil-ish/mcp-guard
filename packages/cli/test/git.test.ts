@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdirSync, statSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createCheckpoint, rollback } from "../src/git/index.js";
@@ -70,6 +70,23 @@ it("prunes old refs and rejects collisions, symlinks, locks and a changed HEAD",
     unlinkSync(join(root, ".git/index.lock"));
     git("commit", "--allow-empty", "-qm", "advance");
     await expect(rollback(root, checkpoint, 1, true)).rejects.toThrow("different branch or HEAD");
+  } finally {
+    dispose();
+  }
+});
+
+it("restores blobs larger than the Git command output buffer", async () => {
+  const { root, write, dispose } = disposableRepo();
+  const bytes = 65 * 1024 * 1024;
+  try {
+    write("large", Buffer.alloc(bytes, 0x61));
+    const checkpoint = await createCheckpoint(root, 3);
+    write("large", "replacement");
+    await rollback(root, checkpoint, 3, true);
+    expect(statSync(join(root, "large")).size).toBe(bytes);
+    const restored = readFileSync(join(root, "large"));
+    expect(restored[0]).toBe(0x61);
+    expect(restored[bytes - 1]).toBe(0x61);
   } finally {
     dispose();
   }
