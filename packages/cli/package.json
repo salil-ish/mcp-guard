@@ -1,0 +1,9 @@
+{
+  "name": "shieldmcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": { "build": "tsc", "typecheck": "tsc --noEmit" },
+  "devDependencies": { "@types/node": "22.20.1" }
+}
