@@ -1,6 +1,6 @@
 # ShieldMCP MCP proxy
 
-The proxy uses the MCP SDK on each leg. It accepts an SDK transport through `startProxy`, or serves legacy HTTP+SSE on loopback through `listenSse`. Each downstream SSE session gets its own upstream MCP connection. Upstreams can be stdio or legacy SSE. The proxy exposes tool discovery and calls. Resources, prompts, callbacks, tasks, and Streamable HTTP are outside this version's scope.
+The proxy uses the MCP SDK on each leg. It accepts an SDK transport through `startProxy`, or serves legacy HTTP+SSE on loopback through `listenSse`. Each downstream SSE session gets its own upstream MCP connection. Upstreams can be stdio or legacy SSE. Windows stdio upstreams require absolute paths to native .exe files to keep shell-based shims out of dispatch. The proxy exposes tool discovery and calls. Resources, prompts, callbacks, tasks, and Streamable HTTP are outside this version's scope.
 
 Policy first authorizes the configured server ID and filters blocked tools. Discovery checks the complete remaining catalog against its manifest. `hashTool` hashes the SDK tool descriptor as canonical JSON with sorted object keys and ordered arrays. The pin covers descriptions, input and output schemas, annotations and other advertised tool fields. `inspectManifest` emits candidate pins for review. Applying changes to trusted configuration and reconnecting is required after a mismatch quarantines a session.
 

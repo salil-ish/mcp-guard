@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, type StdioServerParameters } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
@@ -41,6 +43,13 @@ function blocked(config: GuardConfig, server: string, tool: string): boolean {
 }
 
 async function connect(upstream: Upstream, timeout: number, client: Client): Promise<void> {
+  if (upstream.type === "stdio" && process.platform === "win32") {
+    // cross-spawn may dispatch script shims through cmd.exe even with shell: false.
+    if (!isAbsolute(upstream.command) || !/\.exe$/i.test(upstream.command)
+        || !(await stat(upstream.command).catch(() => undefined))?.isFile()) {
+      throw new Error("Windows stdio requires an absolute executable path");
+    }
+  }
   const transport = upstream.type === "stdio"
     ? new StdioClientTransport({ ...upstream, stderr: "ignore" })
     : new SSEClientTransport(serviceUrl(upstream.url), {
