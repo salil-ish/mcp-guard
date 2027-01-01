@@ -14,7 +14,7 @@ it("validates YAML with safe defaults and rejects ambiguous or unknown policy", 
   expect(parseGuardConfig("mode: strict\nrollback:\n  retention_checkpoints: 3").rollback.retention_checkpoints).toBe(3);
   expect(parseGuardConfig("").mcp_firewall.allowed_servers).toEqual([]);
   for (const invalid of [
-    "mode: enforce\nmode: monitor", "mode: maybe", "rollback: { retention_checkpoints: 0 }",
+    "null", "mode: enforce\nmode: monitor", "mode: maybe", "rollback: { retention_checkpoints: 0 }",
     "mcp_firewall: { unknown: true }", "mcp_firewall: { manifest: { server: { tool: bad } } }",
     "mode: &mode enforce\nsandbox: *mode",
   ]) expect(() => parseGuardConfig(invalid)).toThrow();

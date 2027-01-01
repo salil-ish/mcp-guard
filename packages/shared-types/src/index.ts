@@ -71,7 +71,7 @@ export function parseGuardConfig(source: string): GuardConfig {
   if (document.errors.length || document.warnings.length) {
     throw new Error("Invalid guard.config.yaml");
   }
-  return GuardConfigSchema.parse(document.toJS({ maxAliasCount: 0 }) ?? {});
+  return GuardConfigSchema.parse(document.contents === null ? {} : document.toJS({ maxAliasCount: 0 }));
 }
 
 export type Decision = z.infer<typeof DecisionSchema>;
