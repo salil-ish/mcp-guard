@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "paths": {
+      "@shieldmcp/shared-types": ["./packages/shared-types/src/index.ts"],
+      "@shieldmcp/mcp-proxy": ["./packages/mcp-proxy/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src"]
+}

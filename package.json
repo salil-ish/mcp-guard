@@ -13,8 +13,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc && npm run build --workspaces --if-present",
-    "typecheck": "tsc --noEmit && npm run typecheck --workspaces --if-present",
+    "build": "tsc && npm run build -w @shieldmcp/shared-types && npm run build -w @shieldmcp/mcp-proxy && npm run build -w shieldmcp",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.track-a.json",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",

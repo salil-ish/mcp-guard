@@ -1,0 +1,41 @@
+import { createHash } from "node:crypto";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { ListToolsResultSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().filter(key => object[key] !== undefined)
+      .map(key => `${JSON.stringify(key)}:${canonical(object[key])}`).join(",")}}`;
+  }
+  const primitive = JSON.stringify(value);
+  if (primitive === undefined) throw new Error("Invalid schema value");
+  return primitive;
+}
+
+export function hashTool(tool: Tool): string {
+  return createHash("sha256").update(canonical(tool)).digest("hex");
+}
+
+export async function discoverTools(client: Client, timeout: number, signal?: AbortSignal): Promise<Map<string, Tool>> {
+  const tools = new Map<string, Tool>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  const deadline = AbortSignal.timeout(timeout);
+  const operation = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  do {
+    const page = await client.request({ method: "tools/list", params: cursor === undefined ? undefined : { cursor } },
+      ListToolsResultSchema, { signal: operation, timeout });
+    for (const tool of page.tools) {
+      if (!tool.name || tools.has(tool.name) || tools.size >= 1_000) throw new Error("Invalid tool catalog");
+      tools.set(tool.name, tool);
+    }
+    cursor = page.nextCursor;
+    if (cursor !== undefined) {
+      if (cursors.has(cursor) || cursors.size >= 100) throw new Error("Invalid tool pagination");
+      cursors.add(cursor);
+    }
+  } while (cursor !== undefined);
+  return tools;
+}
