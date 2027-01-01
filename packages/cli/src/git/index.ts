@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { git, records } from "./process.js";
@@ -244,7 +244,9 @@ export async function rollback(cwd: string, id: string, retention: number, confi
         const replacement = join(dirname(destination), `.shieldmcp-${randomUUID()}.tmp`);
         try {
           await writeFile(replacement, contents, { flag: "wx", mode: entry.mode === "100755" ? mode | 0o111 : mode });
-          await rename(replacement, destination);
+          if (!sameFile(before, await fileStat(repo.root, path))) throw new Error("Worktree changed during rollback");
+          if (before) await rename(replacement, destination);
+          else await link(replacement, destination);
         } finally {
           await rm(replacement, { force: true });
         }
