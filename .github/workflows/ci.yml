@@ -44,6 +44,16 @@ jobs:
       - name: Run tests with coverage
         run: npm run test:coverage
 
+      - name: Smoke-test the standalone CLI tarball
+        if: matrix.node == 24
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          npm pack -w shieldmcp --pack-destination "$work"
+          cd "$work"
+          npm install --no-audit --no-fund --ignore-scripts ./shieldmcp-*.tgz
+          ./node_modules/.bin/shieldmcp --help
+
       - name: Upload coverage artifact
         if: matrix.node == 24
         uses: actions/upload-artifact@v7

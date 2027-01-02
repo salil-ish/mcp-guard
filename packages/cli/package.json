@@ -1,0 +1,45 @@
+{
+  "name": "shieldmcp",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc && npm run bundle",
+    "typecheck": "tsc --noEmit",
+    "bundle": "esbuild src/bin.ts --tsconfig=../../tsconfig.track-a.json --bundle --platform=node --target=node20 --format=esm --external:@modelcontextprotocol/sdk --external:smol-toml --external:ajv --external:ajv-formats --external:yaml --external:zod --outfile=dist/shieldmcp.js",
+    "prepack": "npm run bundle"
+  },
+  "devDependencies": {
+    "@shieldmcp/mcp-proxy": "0.1.0",
+    "@shieldmcp/shared-types": "0.1.0",
+    "@types/node": "22.20.1",
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "smol-toml": "1.9.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "bin": {
+    "shieldmcp": "dist/shieldmcp.js"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "description": "Policy firewall and Git checkpoint CLI for MCP tools",
+  "files": [
+    "dist/shieldmcp.js",
+    "src/git/README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/salil-ish/mcp-guard.git",
+    "directory": "packages/cli"
+  }
+}

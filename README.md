@@ -82,6 +82,17 @@ mcp-guard is a heuristic guard, not a proof of safety. Encoded payloads, novel p
 
 Dependabot keeps npm and GitHub Actions dependencies current.
 
+## ShieldMCP Track A
+
+The `packages/` npm workspaces add shared policy contracts, an MCP tool proxy, and a developer CLI alongside the original `Guard` library.
+
+- [Shared contracts and policy](packages/shared-types/README.md)
+- [MCP proxy and manifest pinning](packages/mcp-proxy/README.md)
+- [CLI setup and packaging](packages/cli/README.md)
+- [Git checkpoints and rollback](packages/cli/src/git/README.md)
+
+The service contracts are proposed until the Security Engine and sandbox runner are integrated. Track A tests run against local fixtures.
+
 ## Roadmap
 
 - [ ] MCP proxy mode (wrap any MCP server)
