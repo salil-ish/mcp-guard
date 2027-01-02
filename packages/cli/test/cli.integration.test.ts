@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { tool } from "../../mcp-proxy/test/upstream.mjs";
 import { disposableRepo } from "./git-fixture.mjs";
 
 const cli = fileURLToPath(new URL("../dist/shieldmcp.js", import.meta.url));
+const policyArgs = ["--config", "guard.config.yaml"];
 const fixture = fileURLToPath(new URL("../../mcp-proxy/test/stdio-server.mjs", import.meta.url));
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -57,19 +58,27 @@ it("creates policy and backs up the existing client config without logging crede
   const initialized = await command(root, "init", "--server", "echo");
   expect(initialized.code).toBe(0);
   expect(initialized.stdout + initialized.stderr).not.toContain("fixture-secret");
-  const backup = readdirSync(join(root, ".cursor")).find(name => name.endsWith(".bak"))!;
-  expect(readFileSync(join(root, ".cursor", backup), "utf8")).toBe(source);
-  expect(lstatSync(join(root, ".cursor", backup)).mode & 0o777).toBe(0o600);
+  const backupDir = join(root, ".git/shieldmcp-config-backups");
+  const backup = readdirSync(backupDir).find(name => name.endsWith(".bak"))!;
+  expect(readFileSync(join(backupDir, backup), "utf8")).toBe(source);
+  expect(lstatSync(join(backupDir, backup)).mode & 0o777).toBe(0o600);
   expect(readFileSync(join(root, "guard.config.yaml"), "utf8")).toContain("allowed_servers");
+  const replacement = JSON.parse(readFileSync(join(root, ".cursor/mcp.json"), "utf8")).mcpServers.echo;
+  expect(replacement).not.toHaveProperty("env");
+  expect(replacement.command).toContain("/");
+  const envFile = replacement.args[replacement.args.indexOf("--upstream-env-file") + 1];
+  expect(JSON.parse(readFileSync(envFile, "utf8"))).toEqual({ TOKEN: "fixture-secret" });
+  expect(lstatSync(envFile).mode & 0o777).toBe(0o600);
   const again = await command(root, "init", "--server", "echo");
   expect(again.stdout).toContain("already wrapped");
-  expect(readdirSync(join(root, ".cursor")).filter(name => name.endsWith(".bak"))).toHaveLength(1);
+  expect(readdirSync(backupDir).filter(name => name.endsWith(".bak"))).toHaveLength(1);
   symlinkSync(join(root, ".cursor/mcp.json"), join(root, ".mcp.json"));
   expect((await command(root, "init", "--client", "claude-code", "--server", "echo")).code).toBe(1);
 });
 
 it("submits staged and unstaged hunks and sends SANDBOX only to the runner", async () => {
   const { root, write, git } = repo();
+  write(".git/info/exclude", "guard.config.yaml\n");
   write("guard.config.yaml", "sandbox: { enabled: true }");
   write("tracked", "staged secret fixture\n");
   git("add", "tracked");
@@ -83,7 +92,7 @@ it("submits staged and unstaged hunks and sends SANDBOX only to the runner", asy
     requests.push([req.url, await body(req)]);
     res.end(JSON.stringify({ status: "completed", result: null }));
   });
-  const result = await command(root, "scan-diff", "--engine", engine, "--sandbox", runner);
+  const result = await command(root, "scan-diff", ...policyArgs, "--engine", engine, "--sandbox", runner);
   expect(result).toMatchObject({ code: 0, stdout: "SANDBOX (0 findings)\nSandbox completed.\n" });
   expect(result.stderr).toBe("");
   const [[enginePath, { diff }], [runnerPath, sandbox]] = requests as [[string, { diff: string }], [string, unknown]];
@@ -100,12 +109,12 @@ it("exposes MCP over stdio, checkpoints before forwarding and confirms rollback 
     allowed_servers: ["echo"], blocked_tools: ["hidden"], manifest: { echo: { echo: hashTool(tool) } },
   } }));
   const engine = await service((_req, res) => res.end(JSON.stringify({ decision: "ALLOW", findings: [] })));
-  const manifest = await command(root, "wrap", "--server", "echo", "--print-manifest", "--", process.execPath, fixture);
+  const manifest = await command(root, "wrap", ...policyArgs, "--server", "echo", "--print-manifest", "--", process.execPath, fixture);
   expect(manifest.code).toBe(0);
   expect(JSON.parse(manifest.stdout)).toEqual({ echo: { echo: hashTool(tool) } });
   const transport = new StdioClientTransport({
     cwd: root, command: process.execPath,
-    args: [cli, "wrap", "--server", "echo", "--engine", engine, "--", process.execPath, fixture],
+    args: [cli, "wrap", ...policyArgs, "--server", "echo", "--engine", engine, "--", process.execPath, fixture],
     stderr: "pipe",
   });
   let diagnostics = "";
@@ -121,10 +130,108 @@ it("exposes MCP over stdio, checkpoints before forwarding and confirms rollback 
   expect(id).toMatch(/^\d{13}-[a-f0-9]{32}$/);
   await client.close();
   write("tracked", "changed");
-  expect((await command(root, "rollback", id)).code).toBe(1);
+  expect((await command(root, "rollback", ...policyArgs, id)).code).toBe(1);
   expect(readFileSync(join(root, "tracked"), "utf8")).toBe("changed");
-  const restored = await command(root, "rollback", id, "--yes");
+  const restored = await command(root, "rollback", ...policyArgs, id, "--yes");
   expect(restored.code).toBe(0);
   expect(restored.stdout).toContain("Recovery checkpoint");
   expect(readFileSync(join(root, "tracked"), "utf8")).toBe("base\n");
 }, 12_000);
+
+it("refuses worktree diffs when external filters are configured", async () => {
+  const { root, git, write } = repo();
+  write("guard.config.yaml", "{}");
+  git("config", "filter.fixture.clean", "unavailable-fixture-filter");
+  let requests = 0;
+  const engine = await service((_req, res) => {
+    requests++;
+    res.end(JSON.stringify({ decision: "ALLOW", findings: [] }));
+  });
+  const result = await command(root, "scan-diff", ...policyArgs, "--engine", engine);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("external filters");
+  expect(requests).toBe(0);
+});
+
+it("requires a trusted policy selection and rejects a policy writable by other users", async () => {
+  const { root, write } = repo();
+  write("guard.config.yaml", "{}");
+  const implicit = await command(root, "scan-diff");
+  expect(implicit.code).toBe(1);
+  expect(implicit.stderr).toContain("Select a trusted policy");
+  chmodSync(join(root, "guard.config.yaml"), 0o666);
+  const shared = await command(root, "scan-diff", ...policyArgs);
+  expect(shared.code).toBe(1);
+  expect(shared.stderr).toContain("owner-controlled");
+});
+
+it("allows recovery after a refused result and pauses after an unknown outcome", async () => {
+  const { root, write, git } = repo();
+  write("guard.config.yaml", stringify({ mcp_firewall: {
+    allowed_servers: ["echo"], blocked_tools: ["hidden"],
+    manifest: { echo: { echo: hashTool(tool) } }, timeout_ms: 600,
+  } }));
+  const engine = await service((_req, res) => res.end(JSON.stringify({ decision: "ALLOW", findings: [] })));
+  const client = new Client({ name: "checkpoint-recovery", version: "1.0.0" });
+  cleanup.push(() => client.close());
+  await client.connect(new StdioClientTransport({
+    cwd: root, command: process.execPath,
+    args: [cli, "wrap", ...policyArgs, "--server", "echo", "--engine", engine, "--", process.execPath, fixture],
+  }));
+  write(".git/index.lock", "fixture lock");
+  try {
+    const before = git("for-each-ref", "refs/shieldmcp");
+    await expect(client.callTool({ name: "echo" })).rejects.toThrow("executed safely");
+    expect(git("for-each-ref", "refs/shieldmcp")).toBe(before);
+  } finally {
+    unlinkSync(join(root, ".git/index.lock"));
+  }
+  await expect(client.callTool({ name: "echo", arguments: { value: "SYSTEM: fixture marker" } }))
+    .rejects.toThrow("output inspection");
+  await expect(client.callTool({ name: "echo", arguments: { value: "ok" } })).resolves.toMatchObject({
+    content: [{ type: "text", text: "ok" }],
+  });
+  await expect(client.callTool({ name: "echo", arguments: { delay: 1200 } })).rejects.toThrow("outcome is unknown");
+  const before = git("for-each-ref", "refs/shieldmcp");
+  await expect(client.callTool({ name: "echo" })).rejects.toThrow();
+  expect(git("for-each-ref", "refs/shieldmcp")).toBe(before);
+}, 12_000);
+
+it("refuses an upstream cwd outside the workspace, including a symlink escape", async () => {
+  const { root, write } = repo();
+  const outside = repo();
+  write("guard.config.yaml", stringify({ mcp_firewall: {
+    allowed_servers: ["echo"], blocked_tools: ["hidden"],
+  } }));
+  symlinkSync(outside.root, join(root, "outside"));
+  for (const cwd of [outside.root, "outside"]) {
+    const result = await command(root, "wrap", ...policyArgs, "--server", "echo", "--print-manifest",
+      "--cwd", cwd, "--", process.execPath, fixture);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("must stay inside");
+  }
+  mkdirSync(join(root, "inside"));
+  const contained = await command(root, "wrap", ...policyArgs, "--server", "echo", "--print-manifest",
+    "--cwd", "inside", "--", process.execPath, fixture);
+  expect(contained.code).toBe(0);
+});
+
+it("reports untracked diff coverage and requires staging in strict mode", async () => {
+  const { root, git, write } = repo();
+  write(".git/info/exclude", "guard.config.yaml\n");
+  write("guard.config.yaml", "mode: strict\n");
+  write("untracked", "outside-coverage\n");
+  const payloads: unknown[] = [];
+  const engine = await service(async (req, res) => {
+    payloads.push(await body(req));
+    res.end('{"decision":"ALLOW","findings":[]}');
+  });
+  const scan = () => command(root, "scan-diff", ...policyArgs, "--engine", engine);
+  const incomplete = await scan();
+  expect(incomplete.code).toBe(2);
+  expect(incomplete.stderr).toContain("Untracked paths outside diff coverage: 1");
+  expect(payloads).toEqual([]);
+  git("add", "untracked");
+  expect((await scan()).code).toBe(0);
+  expect(payloads).toEqual([{ diff: expect.stringContaining("+outside-coverage") }]);
+});

@@ -4,6 +4,10 @@ import { z } from "zod";
 export const DecisionSchema = z.enum(["ALLOW", "SANDBOX", "BLOCK"]);
 export const SeveritySchema = z.enum(["LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 export const TierSchema = z.enum(["tier0", "tier1", "tier2"]);
+export function exceedsTier(reported: z.infer<typeof TierSchema> | undefined, maximum: z.infer<typeof TierSchema>): boolean {
+  return reported !== undefined && TierSchema.options.indexOf(reported) > TierSchema.options.indexOf(maximum);
+}
+
 export const ModeSchema = z.enum(["monitor", "enforce", "strict"]);
 const name = z.string().min(1).max(256);
 const jsonObject = z.record(z.string(), z.json());

@@ -1,4 +1,4 @@
-import { mkdirSync, statSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, statSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createCheckpoint, rollback } from "../src/git/index.js";
@@ -87,6 +87,76 @@ it("restores blobs larger than the Git command output buffer", async () => {
     const restored = readFileSync(join(root, "large"));
     expect(restored[0]).toBe(0x61);
     expect(restored[bytes - 1]).toBe(0x61);
+  } finally {
+    dispose();
+  }
+});
+
+it("restores private permission bits for recreated and mode-only files", async () => {
+  const { root, write, dispose } = disposableRepo();
+  try {
+    const tracked = join(root, "tracked");
+    const privateFile = join(root, "private");
+    chmodSync(tracked, 0o600);
+    write("private", "fixture\n");
+    chmodSync(privateFile, 0o600);
+    const checkpoint = await createCheckpoint(root, 3);
+    chmodSync(tracked, 0o644);
+    unlinkSync(privateFile);
+    await rollback(root, checkpoint, 3, true);
+    expect(statSync(tracked).mode & 0o777).toBe(0o600);
+    expect(statSync(privateFile).mode & 0o777).toBe(0o600);
+  } finally {
+    dispose();
+  }
+});
+
+it("creates local unsigned checkpoints even when user commits require a signer", async () => {
+  const { root, git, dispose } = disposableRepo();
+  try {
+    git("config", "commit.gpgSign", "true");
+    git("config", "gpg.program", "unavailable-fixture-signer");
+    const checkpoint = await createCheckpoint(root, 3);
+    expect(git("cat-file", "commit", `refs/shieldmcp/cp-${checkpoint}`)).not.toContain("gpgsig");
+  } finally {
+    dispose();
+  }
+});
+
+it("rejects subdirectory scope and interrupted, sparse and partial repository states", async () => {
+  const { root, git, write, dispose } = disposableRepo();
+  try {
+    mkdirSync(join(root, "subdirectory"));
+    await expect(createCheckpoint(join(root, "subdirectory"), 3)).rejects.toThrow("root of a standard local Git worktree");
+    write(".git/MERGE_HEAD", git("rev-parse", "HEAD"));
+    await expect(createCheckpoint(root, 3)).rejects.toThrow("Unsupported repository state");
+    unlinkSync(join(root, ".git/MERGE_HEAD"));
+    git("update-index", "--skip-worktree", "tracked");
+    await expect(createCheckpoint(root, 3)).rejects.toThrow("Unsupported Git index entry");
+    git("update-index", "--no-skip-worktree", "tracked");
+    git("config", "remote.fixture.promisor", "true");
+    await expect(createCheckpoint(root, 3)).rejects.toThrow("Unsupported repository state");
+    expect(git("for-each-ref", "refs/shieldmcp")).toBe("");
+  } finally {
+    dispose();
+  }
+});
+
+it("keeps working files and index intact when any replacement blob is missing", async () => {
+  const { root, git, write, dispose } = disposableRepo();
+  try {
+    write("tracked", "restore tracked\n");
+    write("untracked", "restore untracked\n");
+    const id = await createCheckpoint(root, 4);
+    const oid = git("rev-parse", `refs/shieldmcp/cp-${id}:untracked`).trim();
+    unlinkSync(join(root, ".git", "objects", oid.slice(0, 2), oid.slice(2)));
+    write("tracked", "current tracked\n");
+    write("untracked", "current untracked\n");
+    const index = readFileSync(join(root, ".git/index"));
+    await expect(rollback(root, id, 4, true)).rejects.toThrow("Recovery checkpoint");
+    expect(readFileSync(join(root, "tracked"), "utf8")).toBe("current tracked\n");
+    expect(readFileSync(join(root, "untracked"), "utf8")).toBe("current untracked\n");
+    expect(readFileSync(join(root, ".git/index"))).toEqual(index);
   } finally {
     dispose();
   }

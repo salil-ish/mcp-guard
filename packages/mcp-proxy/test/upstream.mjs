@@ -5,7 +5,7 @@ export const tool = { name: "echo", description: "Fixture echo", inputSchema: { 
 export const blockedTool = { name: "hidden", inputSchema: { type: "object" } };
 
 export function upstream(toolCatalog = () => tool, onCall = () => {}) {
-  const server = new Server({ name: "fixture", version: "1.0.0" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "fixture", version: "1.0.0" }, { capabilities: { tools: { listChanged: true } } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [toolCatalog(), blockedTool] }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     onCall(params);

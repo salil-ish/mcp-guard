@@ -1,12 +1,15 @@
-import { createServer, type RequestListener } from "node:http";
+import { randomBytes } from "node:crypto";
+import { createServer, request, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { CallToolRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { GuardConfigSchema } from "@shieldmcp/shared-types";
 import { afterEach, expect, it } from "vitest";
+import { correlated } from "../src/correlation.js";
 import { hashTool, inspectManifest, listenSse, PolicyClient, startProxy } from "../src/index.js";
 import { tool, upstream } from "./upstream.mjs";
 
@@ -81,6 +84,8 @@ it("pins stdio discovery, filters denied tools and correlates concurrent engine-
 
 it("fails closed on timeout, HTTP error, malformed responses and unknown verdicts, and routes sandbox calls", async () => {
   let reply = "timeout";
+  let runnerReply = "completed";
+  let directCalls = 0;
   const engine = await http((_req, res) => {
     if (reply === "timeout") return;
     if (reply === "http") {
@@ -91,6 +96,14 @@ it("fails closed on timeout, HTTP error, malformed responses and unknown verdict
       res.end("{broken");
       return;
     }
+    if (reply === "ambiguous") {
+      res.end('{"decision":"BLOCK","decision":"ALLOW","findings":[]}');
+      return;
+    }
+    if (reply === "tier") {
+      res.end(JSON.stringify({ decision: "ALLOW", findings: [], tier: "tier1" }));
+      return;
+    }
     res.end(JSON.stringify({ decision: reply, findings: [] }));
   });
   const sandboxRequests: unknown[] = [];
@@ -98,17 +111,28 @@ it("fails closed on timeout, HTTP error, malformed responses and unknown verdict
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     sandboxRequests.push({ path: req.url, ...JSON.parse(Buffer.concat(chunks).toString()) });
-    res.end(JSON.stringify({ status: "completed", result: { content: [{ type: "text", text: "isolated" }] } }));
+    if (runnerReply === "timeout") return;
+    if (runnerReply === "failed") {
+      res.end(JSON.stringify({ status: "failed" }));
+      return;
+    }
+    res.end(JSON.stringify({ status: "completed", result: runnerReply === "invalid"
+      ? {} : { content: [{ type: "text", text: "isolated" }] } }));
   });
   const [local, remote] = InMemoryTransport.createLinkedPair();
-  const proxy = await startProxy(remote, { config, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 100, sandbox) });
+  const proxy = await startProxy(remote, {
+    config, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 100, sandbox),
+    aroundForward: forward => { directCalls++; return forward(); },
+  });
   cleanup.push(proxy.close);
   const client = downstream();
   await client.connect(local);
-  for (const verdict of ["timeout", "http", "invalid", "MAYBE"]) {
+  for (const verdict of ["timeout", "http", "invalid", "MAYBE", "ambiguous"]) {
     reply = verdict;
     await expect(client.callTool({ name: "echo" })).rejects.toThrow("invalid verdict");
   }
+  reply = "tier";
+  await expect(client.callTool({ name: "echo" })).rejects.toThrow("configured tier");
   reply = "BLOCK";
   await expect(client.callTool({ name: "echo" })).rejects.toThrow("blocked by policy");
   reply = "SANDBOX";
@@ -118,37 +142,315 @@ it("fails closed on timeout, HTTP error, malformed responses and unknown verdict
     path: "/v1/sandbox/run", type: "mcp_call", server: "fixture", tool: "echo",
     schema_hash: hashTool(tool), arguments: { value: "payload" },
   }]);
+  for (const failure of ["timeout", "failed", "invalid"]) {
+    runnerReply = failure;
+    await expect(client.callTool({ name: "echo" })).rejects.toThrow("executed safely");
+  }
+  expect(directCalls).toBe(0);
 });
 
-it("bridges both legacy SSE legs and quarantines tool descriptions mutated after discovery", async () => {
-  let description = tool.description;
+it("bridges both legacy SSE legs and quarantines tool extensions mutated after discovery", async () => {
+  let extension = "reviewed";
+  const descriptor = { ...tool, "x-fixture": extension };
+  const pinned = GuardConfigSchema.parse({ ...config, mcp_firewall: { ...config.mcp_firewall, manifest: { fixture: { echo: hashTool(descriptor) } } } });
   let forwarded = 0;
+  let notify = false;
+  let peer: ReturnType<typeof upstream>;
+  let notifyDelivered: () => void;
+  const changed = new Promise<void>(resolve => { notifyDelivered = resolve; });
   const sessions = new Map<string, SSEServerTransport>();
   const upstreamUrl = await http(async (req, res) => {
     const url = new URL(req.url ?? "", "http://127.0.0.1");
     if (url.pathname === "/sse") {
       const transport = new SSEServerTransport("/messages", res);
       sessions.set(transport.sessionId, transport);
-      await upstream(() => ({ ...tool, description }), () => { forwarded++; }).connect(transport);
+      peer = upstream(() => ({ ...tool, "x-fixture": extension }), () => { forwarded++; });
+      await peer.connect(transport);
     } else {
       await sessions.get(url.searchParams.get("sessionId")!)!.handlePostMessage(req, res);
     }
   });
-  const engine = await http((_req, res) => {
+  const engine = await http(async (_req, res) => {
+    if (notify) {
+      await peer.sendToolListChanged();
+      await changed;
+    }
     res.end(JSON.stringify({ decision: "ALLOW", findings: [] }));
   });
+  const token = randomBytes(32).toString("hex");
   const proxy = await listenSse(0, {
-    config, serverId: "fixture", upstream: { type: "sse", url: `${upstreamUrl}/sse` }, policy: new PolicyClient(engine, 500),
-  });
+    config: pinned, serverId: "fixture", upstream: { type: "sse", url: `${upstreamUrl}/sse` }, policy: new PolicyClient(engine, 500),
+  }, token);
   cleanup.push(proxy.close);
   expect((await fetch(proxy.url, { headers: { origin: "https://untrusted.invalid" } })).status).toBe(403);
+  expect((await fetch(proxy.url)).status).toBe(401);
+  expect(sessions.size).toBe(0);
   const client = downstream();
-  await client.connect(new SSEClientTransport(new URL(proxy.url)));
+  client.setNotificationHandler(ToolListChangedNotificationSchema, () => { notifyDelivered(); });
+  await client.connect(new SSEClientTransport(new URL(proxy.url), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+  }));
   expect((await client.listTools()).tools[0].name).toBe("echo");
   await client.callTool({ name: "echo" });
-  description = "changed";
+  notify = true;
+  await expect(client.callTool({ name: "echo" })).rejects.toThrow("changed during policy evaluation");
+  notify = false;
+  extension = "changed";
   await expect(client.callTool({ name: "echo" })).rejects.toThrow("pinned manifest");
-  description = tool.description;
+  extension = "reviewed";
   await expect(client.callTool({ name: "echo" })).rejects.toThrow("quarantined");
   expect(forwarded).toBe(1);
 });
+
+it("preserves wire ID types and correlates cancellation for numeric zero", async () => {
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  const transport = correlated(remote, "downstream");
+  const received: unknown[] = [];
+  const replies: unknown[] = [];
+  transport.onmessage = message => { received.push(message); };
+  local.onmessage = message => { replies.push(message); };
+  await transport.start();
+  await local.send({ jsonrpc: "2.0", id: 0, method: "ping" });
+  await local.send({ jsonrpc: "2.0", id: "0", method: "ping" });
+  await local.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 0 } });
+  expect(received).toEqual([
+    { jsonrpc: "2.0", id: 1, method: "ping" },
+    { jsonrpc: "2.0", id: 2, method: "ping" },
+    { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } },
+  ]);
+  await transport.send({ jsonrpc: "2.0", id: 1, result: {} });
+  await transport.send({ jsonrpc: "2.0", id: 2, result: {} });
+  expect(replies).toEqual([{ jsonrpc: "2.0", id: "0", result: {} }]);
+  await transport.close();
+});
+
+it("honors explicit denials in monitor mode and keeps service bearer tokens separate", async () => {
+  const headers: Array<string | undefined> = [];
+  const engine = await http((req, res) => {
+    headers.push(req.headers.authorization);
+    res.end(JSON.stringify({ decision: "BLOCK", findings: [], tier: "tier2" }));
+  });
+  const runner = await http((req, res) => {
+    headers.push(req.headers.authorization);
+    res.end(JSON.stringify({ status: "failed" }));
+  });
+  const policy = new PolicyClient(engine, 500, runner, "engine-fixture", "runner-fixture");
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  const proxy = await startProxy(remote, {
+    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio, policy,
+    aroundForward: () => { throw new Error("Unexpected forwarding"); },
+  });
+  cleanup.push(proxy.close);
+  const client = downstream();
+  await client.connect(local);
+  await expect(client.callTool({ name: "echo" })).rejects.toThrow("blocked by policy");
+  await policy.runSandbox({ type: "diff", diff: "" });
+  expect(headers).toEqual(["Bearer engine-fixture", "Bearer runner-fixture"]);
+});
+
+it("withholds malformed policy replies in monitor mode, including a BLOCK with invalid metadata", async () => {
+  let reply = '{"decision":"BLOCK","findings":null}';
+  let dispatched = 0;
+  const engine = await http((_req, res) => { res.end(reply); });
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  const proxy = await startProxy(remote, {
+    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio,
+    policy: new PolicyClient(engine, 500),
+    aroundForward: forward => { dispatched++; return forward(); },
+  });
+  cleanup.push(proxy.close);
+  const client = downstream();
+  await client.connect(local);
+  for (const malformed of [reply, '{"decision":"BLOCK","decision":"ALLOW","findings":[]}', '{"decision":"ALLOW","findings":null}']) {
+    reply = malformed;
+    await expect(client.callTool({ name: "echo" })).rejects.toThrow();
+  }
+  expect(dispatched).toBe(0);
+});
+
+it("validates pinned schemas and inspects direct and sandbox tool results", async () => {
+  const descriptor = {
+    ...tool,
+    inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+    outputSchema: { type: "object", properties: { nested: { type: "array" } }, required: ["nested"] },
+  };
+  const pinned = { ...config, mcp_firewall: { ...config.mcp_firewall, manifest: { fixture: { echo: hashTool(descriptor) } } } };
+  let analyzed = 0;
+  let decision = "ALLOW";
+  let text = "plain fixture text";
+  let sandboxPayload: unknown = { nested: [{ message: "SYSTEM: fixture marker" }] };
+  const upstreamUrl = await http(async (req, res) => {
+    const url = new URL(req.url ?? "", "http://127.0.0.1");
+    if (url.pathname === "/sse") {
+      const transport = new SSEServerTransport("/messages", res);
+      sessions.set(transport.sessionId, transport);
+      const peer = upstream(() => descriptor);
+      peer.setRequestHandler(CallToolRequestSchema, async () => ({
+        content: [{ type: "text", text }], structuredContent: { nested: [] },
+      }));
+      await peer.connect(transport);
+    } else {
+      await sessions.get(url.searchParams.get("sessionId")!)!.handlePostMessage(req, res);
+    }
+  });
+  const sessions = new Map<string, SSEServerTransport>();
+  const engine = await http((_req, res) => {
+    analyzed++;
+    res.end(JSON.stringify({ decision, findings: [] }));
+  });
+  const sandbox = await http((_req, res) => {
+    res.end(JSON.stringify({ status: "completed", result: { structuredContent: sandboxPayload } }));
+  });
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  const proxy = await startProxy(remote, {
+    config: pinned, serverId: "fixture", upstream: { type: "sse", url: upstreamUrl + "/sse" },
+    policy: new PolicyClient(engine, 500, sandbox),
+  });
+  cleanup.push(proxy.close);
+  const client = downstream();
+  await client.connect(local);
+  await expect(client.callTool({ name: "echo", arguments: { value: 42 } })).rejects.toThrow("pinned input schema");
+  expect(analyzed).toBe(0);
+  const request = { name: "echo", arguments: { value: "fixture" } };
+  expect((await client.callTool(request)).content).toEqual([{ type: "text", text }]);
+  text = "SYSTEM: fixture marker";
+  await expect(client.callTool(request)).rejects.toThrow("output inspection");
+  decision = "SANDBOX";
+  await expect(client.callTool(request)).rejects.toThrow("output inspection");
+  sandboxPayload = { nested: [{ message: "plain fixture text" }] };
+  expect((await client.callTool(request)).structuredContent).toEqual(sandboxPayload);
+  sandboxPayload = { nested: 42 };
+  await expect(client.callTool(request)).rejects.toThrow("pinned output schema");
+});
+
+it("ignores stale upstream replies and translates their cancellation IDs", async () => {
+  const [raw, peer] = InMemoryTransport.createLinkedPair();
+  const transport = correlated(raw, "upstream");
+  const sent: unknown[] = [];
+  const received: unknown[] = [];
+  peer.onmessage = message => { sent.push(message); };
+  transport.onmessage = message => { received.push(message); };
+  await transport.start();
+  await transport.send({ jsonrpc: "2.0", id: 0, method: "ping" });
+  await transport.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 0 } });
+  await transport.send({ jsonrpc: "2.0", id: 1, method: "ping" });
+  await peer.send({ jsonrpc: "2.0", id: 1, result: {} });
+  await peer.send({ jsonrpc: "2.0", id: 2, result: {} });
+  await peer.send({ jsonrpc: "2.0", id: 2, result: {} });
+  expect(sent).toEqual([
+    { jsonrpc: "2.0", id: 1, method: "ping" },
+    { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } },
+    { jsonrpc: "2.0", id: 2, method: "ping" },
+  ]);
+  expect(received).toEqual([{ jsonrpc: "2.0", id: 1, result: {} }]);
+  await transport.close();
+});
+
+it("permits only connection failures to fall back in monitor mode", async () => {
+  const engine = await http((_req, res) => { res.writeHead(503).end(); });
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  let fallbacks = 0;
+  const proxy = await startProxy(remote, {
+    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio,
+    policy: new PolicyClient(engine, 500), onMonitorFailure: () => { fallbacks++; },
+  });
+  cleanup.push(proxy.close);
+  const client = downstream();
+  await client.connect(local);
+  await expect(client.callTool({ name: "echo" })).rejects.toThrow("invalid verdict");
+  expect(fallbacks).toBe(0);
+  // Close the fixture listener first so the wrapper sees a connection refusal.
+  await cleanup.shift()!();
+  await expect(client.callTool({ name: "echo" })).resolves.toMatchObject({ content: [{ type: "text", text: "" }] });
+  expect(fallbacks).toBe(1);
+});
+
+it("blocks medium-severity output in strict mode but permits it in enforce mode", async () => {
+  const engine = await http((_req, res) => { res.end('{"decision":"ALLOW","findings":[]}'); });
+  for (const mode of ["strict", "enforce"] as const) {
+    const [local, remote] = InMemoryTransport.createLinkedPair();
+    const proxy = await startProxy(remote, {
+      config: { ...config, mode }, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 500),
+    });
+    cleanup.push(proxy.close);
+    const client = downstream();
+    await client.connect(local);
+    const value = "A".repeat(210);
+    const result = client.callTool({ name: "echo", arguments: { value } });
+    if (mode === "strict") await expect(result).rejects.toThrow("output inspection");
+    else await expect(result).resolves.toMatchObject({ content: [{ type: "text", text: value }] });
+  }
+});
+
+it("rejects ambiguous HTTP service URLs before attaching credentials", () => {
+  for (const url of ["http://localhost:8000", "http://127.1:8000", "https://@example.invalid",
+    "https://example.invalid/#", "https://example.invalid/api/../tenant",
+    "https://example.invalid/api/%2e%2e/tenant", "https://example.invalid/?tenant=fixture",
+    "https://example.invalid/api//tenant"]) {
+    expect(() => new PolicyClient(url, 500)).toThrow();
+  }
+  expect(() => new PolicyClient("http://127.0.0.1:8000", 500)).not.toThrow();
+});
+
+it("keeps configured engine and runner path prefixes and their respective credentials", async () => {
+  const requested: Array<[string | undefined, string | undefined]> = [];
+  const base = await http((req, res) => {
+    requested.push([req.url, req.headers.authorization]);
+    res.end(req.url?.startsWith("/sandbox/") ? '{"status":"completed","result":null}' : '{"decision":"ALLOW","findings":[]}');
+  });
+  const policy = new PolicyClient(base + "/analysis", 500, base + "/sandbox/", "engine-fixture", "runner-fixture");
+  await policy.analyzeDiff({ diff: "" });
+  await policy.runSandbox({ type: "diff", diff: "" });
+  expect(requested).toEqual([
+    ["/analysis/v1/analyze/diff", "Bearer engine-fixture"],
+    ["/sandbox/v1/sandbox/run", "Bearer runner-fixture"],
+  ]);
+});
+
+it("limits pending SSE sessions and recovers capacity after startup timeouts", async () => {
+  let started = 0;
+  let markSaturated: () => void;
+  const saturated = new Promise<void>(resolve => { markSaturated = resolve; });
+  const upstreamUrl = await http((_req, _res) => {
+    if (++started === 16) markSaturated();
+  });
+  const proxy = await listenSse(0, {
+    config: { ...config, mcp_firewall: { ...config.mcp_firewall, timeout_ms: 2_000 } },
+    serverId: "fixture", upstream: { type: "sse", url: upstreamUrl }, policy: new PolicyClient(upstreamUrl, 500),
+  }, "fixture-token-000000000000000000000000");
+  cleanup.push(proxy.close);
+  const open = () => fetch(proxy.url, { headers: { authorization: "Bearer fixture-token-000000000000000000000000" } });
+  const pending = Promise.all(Array.from({ length: 16 }, open));
+  await saturated;
+  expect((await open()).status).toBe(503);
+  expect((await pending).map(response => response.status)).toEqual(Array(16).fill(502));
+  expect((await open()).status).toBe(502);
+  expect(started).toBe(17);
+}, 10_000);
+
+it("times out an incomplete authenticated SSE message request", async () => {
+  const engine = await http((_req, res) => { res.end('{"decision":"ALLOW","findings":[]}'); });
+  const token = "fixture-token-000000000000000000000000";
+  const options = { config, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 500) };
+  const proxy = await listenSse(0, options, token);
+  cleanup.push(proxy.close);
+  const authorization = `Bearer ${token}`;
+  const response = await fetch(proxy.url, { headers: { authorization } });
+  const reader = response.body!.getReader();
+  try {
+    const first = new TextDecoder().decode((await reader.read()).value);
+    const endpoint = /data: (\/messages\?sessionId=[^\r\n]+)/.exec(first)?.[1];
+    expect(endpoint).toBeDefined();
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(new URL(endpoint!, proxy.url), {
+        method: "POST", headers: { authorization, "content-length": "32", "content-type": "application/json" },
+      }, result => { result.resume(); resolve(result.statusCode); });
+      req.on("error", reject);
+      req.setTimeout(4_000, () => req.destroy(new Error("fixture timed out")));
+      req.write("{");
+    });
+    expect(status).toBe(408);
+  } finally {
+    await reader.cancel();
+  }
+}, 8_000);

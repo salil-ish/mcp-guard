@@ -5,7 +5,7 @@ Import the compiled TypeScript types, Zod validators, and `parseGuardConfig` fro
 | Policy key | Meaning |
 | --- | --- |
 | `mode` | `monitor`, `enforce` (default), or `strict` |
-| `llm_routing.max_tier` | Proposed engine routing ceiling, default `tier0` |
+| `llm_routing.max_tier` | Maximum reported engine tier, default `tier0`. The client can check a returned tier after analysis. Model selection and reporting depend on the engine |
 | `mcp_firewall.allowed_servers` | Exact server IDs. Empty denies all |
 | `mcp_firewall.blocked_tools` | Exact tool names or `server/tool` pairs |
 | `mcp_firewall.manifest` | Server ID → tool name → lowercase SHA-256 |

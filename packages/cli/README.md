@@ -1,35 +1,36 @@
 # ShieldMCP CLI
 
-ShieldMCP proxies MCP tool discovery and calls for Cursor, Claude Code, and Codex. Use Node 20.3 or newer. Local checkpoints require Git and a supported Unix worktree.
+Use Node 20.3 or newer. Local checkpoints require Git and a supported Unix worktree.
 
-## Set up a project
+1. Install the packaged CLI into a trusted environment and start it from a trusted IDE profile.
+2. Run `shieldmcp init --server my-server --client cursor` to migrate an existing stdio entry, or supply the upstream executable and arguments after `--`. Cursor, Claude Code and Codex are supported. The default init template is `guard.config.yaml` and initially contains an empty manifest.
+3. Review the policy, then use `shieldmcp wrap --config /trusted/guard.config.yaml --server my-server --print-manifest -- COMMAND ARGS...` to discover the descriptor hashes. This starts the upstream. Review the descriptors and put the approved hashes in the policy before serving tools.
+4. Use `--engine URL` or `SHIELDMCP_ENGINE_URL` to select a policy base URL, which defaults to `http://127.0.0.1:8000`. Set `SHIELDMCP_ENGINE_TOKEN` in the trusted launch environment if required. To enable sandbox routing, set `sandbox.enabled`, choose `--sandbox URL` or `SHIELDMCP_SANDBOX_URL`, and set the separate `SHIELDMCP_SANDBOX_TOKEN` when required. A base such as `https://policy.example/team` sends diff requests to `/team/v1/analyze/diff`. Query strings, fragments, encoded path separators and dot segments are refused.
+5. Reload the IDE and follow its project trust and server approval flow.
 
-1. Install the built package and make the `shieldmcp` executable available in the client's PATH.
-2. From the project root, run `shieldmcp init --server my-server` to wrap a Cursor stdio entry. Use `--client claude-code` for `.mcp.json` or `--client codex` for `.codex/config.toml`. Pass `-- COMMAND ARGS...` to add a new entry instead. `--file PATH` lets you select a different config file for that client.
-3. Review the policy and explicitly allow the server ID. A new policy created by `init` allows the selected server and starts with an empty manifest. If the policy already exists, add the server to `mcp_firewall.allowed_servers` yourself.
-4. With a trusted server, run `shieldmcp wrap --server my-server --print-manifest -- COMMAND ARGS...`. Review the discovered tool descriptors at their source, then copy the emitted entries into `mcp_firewall.manifest`. Manifest output lists hashes and names. It omits descriptions and arguments.
-5. Configure `SHIELDMCP_ENGINE_URL` in the launching environment or pass `--engine URL` to `wrap`. The default is `http://127.0.0.1:8000`. If the engine expects bearer authentication, supply `SHIELDMCP_ENGINE_TOKEN` to the wrapper environment. For SANDBOX, enable `sandbox.enabled` and set `SHIELDMCP_SANDBOX_URL` or `--sandbox URL`.
-6. Reload the client. Follow its normal project trust and server approval flow.
-
-`init` wraps one stdio entry and retains other settings. Existing config is saved in a private `.shieldmcp-*.bak` sibling before replacement. Codex TOML is reserialized, so formatting and comments are preserved in the backup. Generated entries use the project and policy's absolute paths. Remote MCP entries and managed or plugin configuration require manual setup. Cursor uses `.cursor/mcp.json`. The other project formats are described in the client guides. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp#project-scope) · [Codex MCP guide](https://developers.openai.com/codex/mcp)
-
-## Commands
+`init` changes one stdio entry and keeps a private backup of the original configuration. Use `--file PATH` to select an alternate client configuration. Codex TOML is reserialized, and the backup retains comments and original formatting. Add the server ID to `mcp_firewall.allowed_servers` yourself when using an existing policy. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp#project-scope) · [Codex MCP guide](https://developers.openai.com/codex/mcp)
 
 | Command | Behavior |
 | --- | --- |
-| `shieldmcp wrap --server my-server -- command arg` | Runs a stdio MCP endpoint under the proxy. The SDK passes arguments directly. |
-| `shieldmcp wrap --server my-server --sse URL` | Proxies an upstream legacy SSE server. Use `--sse-token-env NAME` for a bearer token and `--listen-sse PORT` for loopback SSE downstream, or omit the latter for stdio. |
-| `shieldmcp scan-diff` | Sends staged and unstaged tracked Git hunks to the engine. Use `--staged` or `--unstaged` for one view. Diffs up to 4 MiB are supported. A SANDBOX verdict sends that diff to the configured runner. |
-| `shieldmcp rollback CHECKPOINT_ID` | Restores a hidden checkpoint after typing `yes` at the prompt or supplying `--yes`. Reports the recovery checkpoint ID. |
+| `shieldmcp wrap --config PATH --server ID -- COMMAND ARGS...` | Serves MCP over stdio. Use `--workspace DIR` to select the project and `--cwd DIR` for a working directory inside it. Checkpointing requires the Git repository root. |
+| `shieldmcp wrap --config PATH --server ID --sse URL` | Connects to a legacy SSE upstream. Use `--sse-token-env NAME` for its bearer credential. For downstream legacy SSE use both `--listen-sse PORT` and `--listen-token-env NAME` with a distinct randomly generated credential. |
+| `shieldmcp scan-diff --config PATH` | Scans tracked changes under the launch directory. Use `--staged` or `--unstaged` to select one view. When scanning unstaged changes it reports how many nonignored paths lack coverage. Strict mode refuses an incomplete scan until those paths are staged or ignored. Diffs are limited to 4 MiB. Staged gitlink changes remain visible. Dirty submodule worktrees, external filters and partial clones are outside diff coverage. |
+| `shieldmcp rollback --config PATH CHECKPOINT_ID [--yes]` | Restores a checkpoint after explicit confirmation and preserves a recovery checkpoint. |
 
-All commands accept `--config PATH`. `wrap` accepts `--workspace DIR` for the working project, `--cwd DIR` for the upstream working directory, and repeated `--pass-env NAME` flags to pass specific variables to the upstream. In a Git worktree, `wrap` creates a checkpoint before each direct ALLOW and prints the ID to stderr. Calls with checkpointing enabled are serialized within that wrapper. `--no-checkpoint` opts out. Git checkpoints are described in [the Git module notes](src/git/README.md).
+## Trusted launch and environment
 
-The proxy gates MCP calls made through the configured connection. Native host shell commands, direct filesystem edits, other MCP connections, and the upstream's startup code execute outside it. Launching a server is a trust decision. The decision engine receives tool arguments and Git diffs. The configured sandbox service is responsible for isolation.
+Supply an explicit policy path for runtime commands with `--config` or `SHIELDMCP_CONFIG`. Relative CLI paths resolve from the wrapper's launch directory. On Unix the policy is opened as a bounded, single-link regular file, without symlinks, under owner-controlled directories. Group- or other-writable paths are refused apart from administrator-controlled sticky directories. On Windows, configure access with OS ACLs. Place policies and IDE launch entries outside workspaces that untrusted users can edit. An explicitly selected workspace policy inherits the trust of that workspace. The executable, dependency installation, launch environment, Git configuration and service destinations are also trusted inputs.
 
-`scan-diff` returns exit code 2 for policy denial or a failed sandbox run and exit code 1 for setup, input, or Git errors. It returns 0 for an allowed or successfully sandboxed scan, an empty diff, or an engine outage explicitly reported in monitor mode.
+`init` records the resolved Node and installed CLI paths. It moves literal upstream environment variables into a private sidecar and removes the upstream's environment and working directory from the wrapper entry. Protected Git metadata is used when available, otherwise the files go under the user's private ShieldMCP configuration directory. Use `--upstream-env-file PATH` for a private JSON object of literal string values and repeat `--pass-env NAME` for specific variables supplied by the trusted launcher. If an IDE interpolated variables in the original entry, resolve them in that launcher and pass the names explicitly. The SDK still supplies a small set of OS defaults to stdio servers. ShieldMCP control variables and downstream listener credentials cannot be explicitly passed through. Older entries generated by ShieldMCP should be reinitialized from the original upstream entry to migrate them. Reinitialize if the installed CLI or Node moves.
+
+The wrapper and a stdio upstream may run under the same user. File ownership and environment separation reduce accidental sharing. The working-directory check resolves symlinks and confines the launch directory. The upstream's actual file and process access remains governed by the OS. A process with equivalent OS privileges may still read or change files, influence launch or Git configuration, reach local services, or bypass the wrapper entirely. Use an OS isolation boundary and an independently managed policy and launcher when the upstream or workspace is untrusted. The configured runner must separately resolve server identity and enforce isolation. Local fixtures verify routing and result handling.
+
+## Checkpoint recovery
+
+Within a checkpointing wrapper, direct calls are serialized. A checkpoint is saved before dispatch and its ID is written to stderr. A checkpoint failure or rejected revalidation stops that call before dispatch, and a later call may retry the checkpoint. A terminal reply rejected by output inspection leaves the checkpoint usable without freezing the queue. A timeout, cancellation or transport failure after attempted dispatch freezes further direct forwarding in that wrapper. Verify that upstream work is quiescent and inspect the worktree and recorded checkpoint before restarting. Use `--no-checkpoint` to disable automatic checkpointing. Storage, retention and rollback limits are in [the Git module notes](src/git/README.md).
+
+`scan-diff` exits with code 2 for policy denial, a rejected verdict, or a failed sandbox run, and code 1 for setup, input, or Git errors. It exits with code 0 for an allow decision, a successful sandbox response, an empty diff, or an explicitly reported monitor fallback on a connection-establishment failure.
 
 ## Build and distribution
 
-From a repo checkout, run `npm ci`, `npm run typecheck`, `npm run build`, and `npm test`. Preview the executable with `node packages/cli/dist/shieldmcp.js --help`.
-
-`npm pack -w shieldmcp --pack-destination /tmp` builds a standalone CLI tarball. It bundles the internal workspaces and declares external runtime dependencies. Install the tarball in a disposable directory to test its CLI. The existing release workflow continues to package the MVP library. Coordinate npm package ownership and future release configuration with `@yajas360` before publishing. `npx shieldmcp` becomes available after a release to the public npm registry.
+From the checkout, run `npm ci`, `npm run typecheck`, `npm run build`, and `npm test`. Use `npm pack -w shieldmcp --pack-destination /tmp` to build the standalone CLI tarball. Install it in a disposable directory and run `shieldmcp --help` to verify the installation. The existing release workflow packages the scoped MVP library. Coordinate CLI package ownership and release configuration with `@yajas360` before publishing.

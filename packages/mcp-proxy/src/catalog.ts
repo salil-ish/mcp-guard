@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ListToolsResultSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -18,6 +19,11 @@ export function hashTool(tool: Tool): string {
   return createHash("sha256").update(canonical(tool)).digest("hex");
 }
 
+// Validate the SDK shape without using its projected result. Projection strips
+// tool extension fields before pinning and can hide a descriptor change.
+const catalogPage = z.custom<{ tools: Tool[]; nextCursor?: string }>(value =>
+  z.json().safeParse(value).success && ListToolsResultSchema.safeParse(value).success);
+
 export async function discoverTools(client: Client, timeout: number, signal?: AbortSignal): Promise<Map<string, Tool>> {
   const tools = new Map<string, Tool>();
   const cursors = new Set<string>();
@@ -26,7 +32,7 @@ export async function discoverTools(client: Client, timeout: number, signal?: Ab
   const operation = signal ? AbortSignal.any([signal, deadline]) : deadline;
   do {
     const page = await client.request({ method: "tools/list", params: cursor === undefined ? undefined : { cursor } },
-      ListToolsResultSchema, { signal: operation, timeout });
+      catalogPage, { signal: operation, timeout });
     for (const tool of page.tools) {
       if (!tool.name || tools.has(tool.name) || tools.size >= 1_000) throw new Error("Invalid tool catalog");
       tools.set(tool.name, tool);
