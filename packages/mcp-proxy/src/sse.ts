@@ -3,9 +3,11 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { startProxy, type ProxyOptions } from "./proxy.js";
+import { authorizeUpstream } from "./launch.js";
 
 export async function listenSse(port: number, options: ProxyOptions, accessToken: string) {
   if (!options.config.mcp_firewall.allowed_servers.includes(options.serverId)) throw new Error("MCP server is not allowed");
+  authorizeUpstream(options.serverId, options.upstream, options.launchPolicy);
   if (!/^[A-Za-z0-9._~+/-]{32,256}={0,2}$/.test(accessToken ?? "")) {
     throw new Error("Downstream SSE requires a strong bearer token");
   }

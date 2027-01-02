@@ -6,7 +6,7 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { DEFAULT_INHERITED_ENV_VARS } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { listenSse, PolicyClient, PolicyUnavailable, startProxy, inspectManifest, UnknownMcpOutcome, type ProxyOptions, type Upstream } from "@shieldmcp/mcp-proxy";
+import { authorizeEnvironmentFile, listenSse, PolicyClient, PolicyUnavailable, startProxy, inspectManifest, LaunchAuthorizationError, parseLaunchPolicy, UnknownMcpOutcome, type LaunchPolicy, type ProxyOptions, type Upstream } from "@shieldmcp/mcp-proxy";
 import { exceedsTier, parseGuardConfig, type GuardConfig } from "@shieldmcp/shared-types";
 import { CliError, harness, initialize, readManaged, serverName, upstreamEnvName } from "./client-config.js";
 import { createCheckpoint, rollback } from "./git/index.js";
@@ -22,6 +22,7 @@ const usage = `ShieldMCP
   shieldmcp rollback CHECKPOINT_ID [--yes]
 
 Select a trusted policy with --config PATH or SHIELDMCP_CONFIG.
+For wrap, select an external launch policy with --launch-policy PATH or SHIELDMCP_LAUNCH_POLICY.
 Use --cwd DIR, --upstream-env-file PATH and repeat --pass-env NAME for stdio upstreams.
 Use --sse-token-env NAME to pass an SSE bearer token from the environment.
 Use --no-checkpoint to opt out of automatic Git checkpoints in wrap.
@@ -34,7 +35,7 @@ const service = { engine: value, sandbox: value };
 const definitions = {
   init: { ...common, client: value, server: value, file: value },
   wrap: {
-    ...common, ...service, server: value, workspace: value, cwd: value, "pass-env": { ...value, multiple: true }, "upstream-env-file": value,
+    ...common, ...service, server: value, workspace: value, cwd: value, "launch-policy": value, "pass-env": { ...value, multiple: true }, "upstream-env-file": value,
     sse: value, "listen-sse": value, "listen-token-env": value, "sse-token-env": value, "print-manifest": flag, "no-checkpoint": flag,
   },
   "scan-diff": { ...common, ...service, staged: flag, unstaged: flag },
@@ -54,6 +55,21 @@ async function loadPolicy(cwd: string, selected?: string): Promise<GuardConfig> 
   }
 }
 
+async function loadLaunchPolicy(workspace: string, selected?: string): Promise<LaunchPolicy> {
+  const path = selected ?? process.env.SHIELDMCP_LAUNCH_POLICY;
+  if (!path || !isAbsolute(path)) throw new CliError("Select an absolute --launch-policy path outside the workspace.");
+  const normalized = resolve(path);
+  if (inside(workspace, normalized)) throw new CliError("Launch policy must be located outside the workspace.");
+  try {
+    const source = await readManaged(normalized, true, true);
+    if (source === undefined) throw new Error("Launch policy does not exist");
+    return parseLaunchPolicy(source);
+  } catch (cause) {
+    if (cause instanceof CliError) throw cause;
+    throw new CliError("Could not read a valid trusted launch policy.");
+  }
+}
+
 function makePolicy(config: GuardConfig, engine?: string, sandbox?: string): PolicyClient {
   const base = engine ?? process.env.SHIELDMCP_ENGINE_URL ?? "http://127.0.0.1:8000";
   const runner = sandbox ?? process.env.SHIELDMCP_SANDBOX_URL;
@@ -69,7 +85,7 @@ function envName(key: string): string {
   return key;
 }
 
-async function upstreamEnvironment(file: string | undefined, names: string[], reserved: string[], credentials: Array<string | undefined>): Promise<Record<string, string>> {
+async function upstreamEnvironment(policy: LaunchPolicy, serverId: string, file: string | undefined, names: string[], reserved: string[], credentials: Array<string | undefined>): Promise<Record<string, string>> {
   const env = new Map<string, string>();
   function add(name: string, value: string): void {
     const normalized = upstreamEnvName(name).toUpperCase();
@@ -84,8 +100,10 @@ async function upstreamEnvironment(file: string | undefined, names: string[], re
     if (value === undefined) throw new CliError("A requested upstream environment variable is unavailable.");
     add(name, value);
   }
+  const source = file === undefined ? undefined : await readManaged(file, true, true);
+  authorizeEnvironmentFile(policy, serverId, file === undefined ? undefined : { path: file, source: source ?? "" });
   if (file !== undefined) {
-    const data = JSON.parse(await readManaged(file, true, true) ?? "null");
+    const data = JSON.parse(source ?? "null");
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new CliError("Invalid upstream environment file.");
     for (const [name, value] of Object.entries(data)) {
       if (typeof value !== "string") throw new CliError("Upstream environment values must be strings.");
@@ -95,18 +113,17 @@ async function upstreamEnvironment(file: string | undefined, names: string[], re
   return Object.fromEntries(env);
 }
 
-async function gitWorkspace(cwd: string): Promise<boolean> {
+async function gitRoot(cwd: string): Promise<string | undefined> {
   let directory = cwd;
   for (;;) {
     try {
       await lstat(join(directory, ".git"));
-      if (directory !== cwd) throw new CliError("Checkpointing requires --workspace to select the repository root.");
-      return true;
+      return directory;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const parent = dirname(directory);
-    if (parent === directory) return false;
+    if (parent === directory) return undefined;
     directory = parent;
   }
 }
@@ -114,11 +131,15 @@ async function gitWorkspace(cwd: string): Promise<boolean> {
 async function upstreamDirectory(workspace: string, selected: string): Promise<string> {
   const path = await realpath(resolve(workspace, selected)).catch(() => undefined);
   if (!path || !(await stat(path)).isDirectory()) throw new CliError("Upstream working directory is unavailable.");
-  const within = relative(workspace, path);
-  if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
+  if (!inside(workspace, path)) {
     throw new CliError("Upstream working directory must stay inside the selected workspace.");
   }
   return path;
+}
+
+function inside(root: string, path: string): boolean {
+  const offset = relative(root, path);
+  return offset !== ".." && !offset.startsWith(`..${sep}`) && !isAbsolute(offset);
 }
 
 function withCheckpoint(workspace: string, retention: number): ProxyOptions["aroundForward"] {
@@ -177,7 +198,8 @@ async function serve(options: ProxyOptions, port?: number, accessToken?: string)
       process.off("SIGTERM", stop);
       await listener.close();
     }
-  } catch {
+  } catch (cause) {
+    if (cause instanceof LaunchAuthorizationError) throw new CliError(cause.message);
     throw new CliError("Could not start or run the MCP proxy. Verify the server, command, and policy.");
   }
 }
@@ -306,11 +328,16 @@ async function main(argv: string[]): Promise<number> {
     if (tokenKey && !token) throw new CliError("The requested SSE bearer token is unavailable.");
     const accessToken = listenerKey === undefined ? undefined : process.env[listenerKey];
     const controlTokens = [process.env.SHIELDMCP_ENGINE_TOKEN, process.env.SHIELDMCP_SANDBOX_TOKEN];
+    const upstreamCwd = values.sse ? undefined : await upstreamDirectory(workspace, values.cwd ?? ".");
+    const repository = await gitRoot(workspace);
+    const launchPolicy = await loadLaunchPolicy(repository ?? workspace, values["launch-policy"]);
     const upstream: Upstream = values.sse ? {
       type: "sse", url: values.sse, headers: token ? { authorization: `Bearer ${token}` } : undefined,
     } : {
-      type: "stdio", command: command[0], args: command.slice(1), cwd: await upstreamDirectory(workspace, values.cwd ?? "."),
+      type: "stdio", command: command[0], args: command.slice(1), cwd: upstreamCwd,
       env: await upstreamEnvironment(
+        launchPolicy,
+        server,
         values["upstream-env-file"] === undefined ? undefined : resolve(cwd, values["upstream-env-file"]),
         passEnv,
         listenerKey === undefined ? [] : [listenerKey.toUpperCase()],
@@ -319,8 +346,9 @@ async function main(argv: string[]): Promise<number> {
     };
     if (values["print-manifest"]) {
       try {
-        console.log(JSON.stringify(await inspectManifest(config, server, upstream), null, 2));
-      } catch {
+        console.log(JSON.stringify(await inspectManifest(config, server, upstream, launchPolicy), null, 2));
+      } catch (cause) {
+        if (cause instanceof LaunchAuthorizationError) throw new CliError(cause.message);
         throw new CliError("Could not discover a manifest for the allowlisted server.");
       }
       return 0;
@@ -333,12 +361,16 @@ async function main(argv: string[]): Promise<number> {
     if ((accessToken && [token, ...controlTokens].includes(accessToken)) || (token && controlTokens.includes(token))) {
       throw new CliError("Use separate SSE and service bearer credentials.");
     }
+    if (repository && repository !== workspace && !values["no-checkpoint"]) {
+      throw new CliError("Checkpointing requires --workspace to select the repository root.");
+    }
     await serve({
       serverId: server,
       config,
       upstream,
+      launchPolicy,
       policy: makePolicy(config, values.engine, values.sandbox),
-      aroundForward: !values["no-checkpoint"] && await gitWorkspace(workspace)
+      aroundForward: !values["no-checkpoint"] && repository
         ? withCheckpoint(workspace, config.rollback.retention_checkpoints) : undefined,
       onMonitorFailure: () => console.error("Security engine unavailable in monitor mode."),
     }, port === undefined ? undefined : Number(port), accessToken);
@@ -388,6 +420,6 @@ function parse<T extends ParseArgsConfig["options"]>(args: string[], options: T,
 main(process.argv.slice(2)).then(code => {
   process.exitCode = code;
 }).catch(error => {
-  console.error(error instanceof CliError ? error.message : "ShieldMCP could not complete the operation.");
+  console.error(error instanceof CliError || error instanceof LaunchAuthorizationError ? error.message : "ShieldMCP could not complete the operation.");
   process.exitCode = 1;
 });

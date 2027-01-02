@@ -1,17 +1,22 @@
 import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CallToolRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { GuardConfigSchema } from "@shieldmcp/shared-types";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { correlated } from "../src/correlation.js";
-import { hashTool, inspectManifest, listenSse, PolicyClient, startProxy } from "../src/index.js";
+import { hashTool, inspectManifest, LaunchAuthorizationError, listenSse, PolicyClient, startProxy } from "../src/index.js";
 import { tool, upstream } from "./upstream.mjs";
+import { fixtureExecutable, trustedHost, trustedRemote } from "./launch-fixture.mjs";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -30,9 +35,11 @@ async function http(handler: RequestListener) {
 
 const upstreamStdio = {
   type: "stdio" as const,
-  command: process.execPath,
+  command: fixtureExecutable,
+  cwd: process.cwd(),
   args: [fileURLToPath(new URL("./stdio-server.mjs", import.meta.url))],
 };
+const stdioLaunch = await trustedHost("fixture", upstreamStdio.cwd, upstreamStdio.args);
 const config = GuardConfigSchema.parse({
   mode: "strict",
   mcp_firewall: {
@@ -60,9 +67,9 @@ it("pins stdio discovery, filters denied tools and correlates concurrent engine-
   });
   const reversed = { inputSchema: tool.inputSchema, description: tool.description, name: tool.name };
   expect(hashTool(reversed)).toBe(hashTool(tool));
-  expect(await inspectManifest(config, "fixture", upstreamStdio)).toEqual(config.mcp_firewall.manifest);
+  expect(await inspectManifest(config, "fixture", upstreamStdio, stdioLaunch)).toEqual(config.mcp_firewall.manifest);
   const [local, remote] = InMemoryTransport.createLinkedPair();
-  const proxy = await startProxy(remote, { config, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 500) });
+  const proxy = await startProxy(remote, { config, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch, policy: new PolicyClient(engine, 500) });
   cleanup.push(proxy.close);
   const client = downstream();
   await client.connect(local);
@@ -79,7 +86,7 @@ it("pins stdio discovery, filters denied tools and correlates concurrent engine-
     path: "/v1/analyze/mcp-call", server: "fixture", tool: "echo",
     schema_hash: hashTool(tool), arguments: { value: "fast" },
   });
-  await expect(startProxy(remote, { config, serverId: "unknown", upstream: upstreamStdio, policy: new PolicyClient(engine, 500) })).rejects.toThrow("not allowed");
+  await expect(startProxy(remote, { config, serverId: "unknown", upstream: upstreamStdio, launchPolicy: stdioLaunch, policy: new PolicyClient(engine, 500) })).rejects.toThrow("not allowed");
 });
 
 it("fails closed on timeout, HTTP error, malformed responses and unknown verdicts, and routes sandbox calls", async () => {
@@ -121,7 +128,7 @@ it("fails closed on timeout, HTTP error, malformed responses and unknown verdict
   });
   const [local, remote] = InMemoryTransport.createLinkedPair();
   const proxy = await startProxy(remote, {
-    config, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 100, sandbox),
+    config, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch, policy: new PolicyClient(engine, 100, sandbox),
     aroundForward: forward => { directCalls++; return forward(); },
   });
   cleanup.push(proxy.close);
@@ -179,7 +186,7 @@ it("bridges both legacy SSE legs and quarantines tool extensions mutated after d
   });
   const token = randomBytes(32).toString("hex");
   const proxy = await listenSse(0, {
-    config: pinned, serverId: "fixture", upstream: { type: "sse", url: `${upstreamUrl}/sse` }, policy: new PolicyClient(engine, 500),
+    config: pinned, serverId: "fixture", upstream: { type: "sse", url: `${upstreamUrl}/sse` }, launchPolicy: trustedRemote("fixture", `${upstreamUrl}/sse`), policy: new PolicyClient(engine, 500),
   }, token);
   cleanup.push(proxy.close);
   expect((await fetch(proxy.url, { headers: { origin: "https://untrusted.invalid" } })).status).toBe(403);
@@ -237,7 +244,7 @@ it("honors explicit denials in monitor mode and keeps service bearer tokens sepa
   const policy = new PolicyClient(engine, 500, runner, "engine-fixture", "runner-fixture");
   const [local, remote] = InMemoryTransport.createLinkedPair();
   const proxy = await startProxy(remote, {
-    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio, policy,
+    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch, policy,
     aroundForward: () => { throw new Error("Unexpected forwarding"); },
   });
   cleanup.push(proxy.close);
@@ -254,7 +261,7 @@ it("withholds malformed policy replies in monitor mode, including a BLOCK with i
   const engine = await http((_req, res) => { res.end(reply); });
   const [local, remote] = InMemoryTransport.createLinkedPair();
   const proxy = await startProxy(remote, {
-    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio,
+    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch,
     policy: new PolicyClient(engine, 500),
     aroundForward: forward => { dispatched++; return forward(); },
   });
@@ -303,7 +310,7 @@ it("validates pinned schemas and inspects direct and sandbox tool results", asyn
   });
   const [local, remote] = InMemoryTransport.createLinkedPair();
   const proxy = await startProxy(remote, {
-    config: pinned, serverId: "fixture", upstream: { type: "sse", url: upstreamUrl + "/sse" },
+    config: pinned, serverId: "fixture", upstream: { type: "sse", url: upstreamUrl + "/sse" }, launchPolicy: trustedRemote("fixture", upstreamUrl + "/sse"),
     policy: new PolicyClient(engine, 500, sandbox),
   });
   cleanup.push(proxy.close);
@@ -351,7 +358,7 @@ it("permits only connection failures to fall back in monitor mode", async () => 
   const [local, remote] = InMemoryTransport.createLinkedPair();
   let fallbacks = 0;
   const proxy = await startProxy(remote, {
-    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio,
+    config: { ...config, mode: "monitor" }, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch,
     policy: new PolicyClient(engine, 500), onMonitorFailure: () => { fallbacks++; },
   });
   cleanup.push(proxy.close);
@@ -370,7 +377,7 @@ it("blocks medium-severity output in strict mode but permits it in enforce mode"
   for (const mode of ["strict", "enforce"] as const) {
     const [local, remote] = InMemoryTransport.createLinkedPair();
     const proxy = await startProxy(remote, {
-      config: { ...config, mode }, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 500),
+      config: { ...config, mode }, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch, policy: new PolicyClient(engine, 500),
     });
     cleanup.push(proxy.close);
     const client = downstream();
@@ -416,7 +423,7 @@ it("limits pending SSE sessions and recovers capacity after startup timeouts", a
   });
   const proxy = await listenSse(0, {
     config: { ...config, mcp_firewall: { ...config.mcp_firewall, timeout_ms: 2_000 } },
-    serverId: "fixture", upstream: { type: "sse", url: upstreamUrl }, policy: new PolicyClient(upstreamUrl, 500),
+    serverId: "fixture", upstream: { type: "sse", url: upstreamUrl }, launchPolicy: trustedRemote("fixture", upstreamUrl), policy: new PolicyClient(upstreamUrl, 500),
   }, "fixture-token-000000000000000000000000");
   cleanup.push(proxy.close);
   const open = () => fetch(proxy.url, { headers: { authorization: "Bearer fixture-token-000000000000000000000000" } });
@@ -431,7 +438,7 @@ it("limits pending SSE sessions and recovers capacity after startup timeouts", a
 it("times out an incomplete authenticated SSE message request", async () => {
   const engine = await http((_req, res) => { res.end('{"decision":"ALLOW","findings":[]}'); });
   const token = "fixture-token-000000000000000000000000";
-  const options = { config, serverId: "fixture", upstream: upstreamStdio, policy: new PolicyClient(engine, 500) };
+  const options = { config, serverId: "fixture", upstream: upstreamStdio, launchPolicy: stdioLaunch, policy: new PolicyClient(engine, 500) };
   const proxy = await listenSse(0, options, token);
   cleanup.push(proxy.close);
   const authorization = `Bearer ${token}`;
@@ -454,3 +461,70 @@ it("times out an incomplete authenticated SSE message request", async () => {
     await reader.cancel();
   }
 }, 8_000);
+
+it("authorizes stdio before the SDK can start a subprocess, including during discovery", async () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "shieldmcp-launch-fixture-")));
+  cleanup.push(async () => { rmSync(directory, { recursive: true, force: true }); });
+  const marker = join(directory, "started");
+  const artifact = join(directory, "upstream.mjs");
+  const stdioFixture = new URL("./stdio-server.mjs", import.meta.url).href;
+  const program = `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "started"); await import(${JSON.stringify(stdioFixture)});`;
+  writeFileSync(artifact, program, { mode: 0o600 });
+  const candidate = { type: "stdio" as const, command: fixtureExecutable, cwd: directory, args: [artifact] };
+  const approved = await trustedHost("fixture", directory, candidate.args, [artifact]);
+  const wrongDigest = structuredClone(approved);
+  wrongDigest.servers.fixture.executable.sha256 = "0".repeat(64);
+  const linked = join(directory, "linked-node");
+  symlinkSync(fixtureExecutable, linked);
+  const symlinkGrant = structuredClone(approved);
+  symlinkGrant.servers.fixture.executable.path = linked;
+  const sandboxOnly = { version: 1 as const, servers: { fixture: { trust: "sandbox_required" as const } } };
+  let runnerRequests = 0;
+  const runner = await http((_req, res) => {
+    runnerRequests++;
+    res.end('{"status":"completed","result":null}');
+  });
+
+  const transportStart = vi.spyOn(StdioClientTransport.prototype, "start");
+  try {
+    const cases = [
+      { upstream: candidate, launchPolicy: undefined },
+      { upstream: candidate, launchPolicy: sandboxOnly },
+      { upstream: candidate, launchPolicy: wrongDigest },
+      { upstream: { ...candidate, command: linked }, launchPolicy: symlinkGrant },
+      { upstream: { ...candidate, command: "node" }, launchPolicy: approved },
+      { upstream: { ...candidate, args: [...candidate.args, "other"] }, launchPolicy: approved },
+      { upstream: { ...candidate, env: { FIXTURE: "value" } }, launchPolicy: approved },
+    ];
+    for (const { upstream, launchPolicy } of cases) {
+      const [, remote] = InMemoryTransport.createLinkedPair();
+      const options = { config, serverId: "fixture", upstream, launchPolicy, policy: new PolicyClient(runner, 500, runner) };
+      await expect(startProxy(remote, options)).rejects.toBeInstanceOf(LaunchAuthorizationError);
+      await expect(inspectManifest(config, "fixture", upstream, launchPolicy)).rejects.toBeInstanceOf(LaunchAuthorizationError);
+    }
+    writeFileSync(artifact, program + "\n// changed");
+    await expect(inspectManifest(config, "fixture", candidate, approved)).rejects.toBeInstanceOf(LaunchAuthorizationError);
+    expect(transportStart).not.toHaveBeenCalled();
+    expect(existsSync(marker)).toBe(false);
+    expect(runnerRequests).toBe(0);
+    writeFileSync(artifact, program);
+    await expect(inspectManifest(config, "fixture", candidate, approved)).resolves.toEqual(config.mcp_firewall.manifest);
+    expect(transportStart).toHaveBeenCalledTimes(1);
+    expect(existsSync(marker)).toBe(true);
+  } finally {
+    transportStart.mockRestore();
+  }
+});
+
+it("does not connect to an SSE endpoint without an exact trusted remote grant", async () => {
+  let contacts = 0;
+  const url = await http((_req, res) => { contacts++; res.end(); });
+  const [, remote] = InMemoryTransport.createLinkedPair();
+  const options = {
+    config, serverId: "fixture", upstream: { type: "sse" as const, url },
+    launchPolicy: trustedRemote("fixture", url + "/different"), policy: new PolicyClient(url, 500),
+  };
+  await expect(startProxy(remote, options)).rejects.toBeInstanceOf(LaunchAuthorizationError);
+  await expect(listenSse(0, options, "fixture-token-000000000000000000000000")).rejects.toBeInstanceOf(LaunchAuthorizationError);
+  expect(contacts).toBe(0);
+});

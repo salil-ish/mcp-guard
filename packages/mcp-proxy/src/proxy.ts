@@ -1,7 +1,5 @@
-import { stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport, type StdioServerParameters } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -15,6 +13,7 @@ import { correlated, rejectedToolCall } from "./correlation.js";
 import { discoverTools, hashTool } from "./catalog.js";
 import { isBlock, PolicyClient, PolicyUnavailable, serviceUrl } from "./http.js";
 import { compileSchema, outputAllowed } from "./inspection.js";
+import { authorizeUpstream, LaunchAuthorizationError, verifyHostLaunch, type LaunchPolicy, type Upstream } from "./launch.js";
 
 const toolResult = CallToolResultSchema.extend({ content: z.array(ContentBlockSchema).optional() })
   .refine(result => result.content !== undefined || result.structuredContent !== undefined)
@@ -50,16 +49,14 @@ function boundedEventStream(response: Response): Response {
 
 export { hashTool } from "./catalog.js";
 export { PolicyClient, PolicyUnavailable } from "./http.js";
+export { authorizeEnvironmentFile, LaunchAuthorizationError, parseLaunchPolicy, type LaunchPolicy, type Upstream } from "./launch.js";
 export class UnknownMcpOutcome extends Error {}
-
-export type Upstream =
-  | ({ type: "stdio" } & Omit<StdioServerParameters, "stderr">)
-  | { type: "sse"; url: string; headers?: Record<string, string> };
 
 export interface ProxyOptions {
   serverId: string;
   config: GuardConfig;
   upstream: Upstream;
+  launchPolicy?: LaunchPolicy;
   policy: PolicyClient;
   aroundForward?: (forward: () => Promise<CallToolResult>, signal: AbortSignal) => Promise<CallToolResult>;
   onMonitorFailure?: () => void;
@@ -80,15 +77,10 @@ function blocked(config: GuardConfig, server: string, tool: string): boolean {
   return list.includes(tool) || list.includes(`${server}/${tool}`);
 }
 
-async function connect(upstream: Upstream, timeout: number, client: Client, lifecycle?: AbortSignal, onToolSend?: (params: object) => void): Promise<void> {
+async function connect(authorized: ReturnType<typeof authorizeUpstream>, timeout: number, client: Client, lifecycle?: AbortSignal, onToolSend?: (params: object) => void): Promise<void> {
   lifecycle?.throwIfAborted();
-  if (upstream.type === "stdio" && process.platform === "win32") {
-    // cross-spawn may dispatch script shims through cmd.exe even with shell: false.
-    if (!isAbsolute(upstream.command) || !/\.exe$/i.test(upstream.command)
-        || !(await stat(upstream.command).catch(() => undefined))?.isFile()) {
-      throw new Error("Windows stdio requires an absolute executable path");
-    }
-  }
+  const { upstream, grant } = authorized;
+  if (grant) await verifyHostLaunch(grant, lifecycle);
   const url = upstream.type === "sse" ? serviceUrl(upstream.url) : undefined;
   const raw = upstream.type === "stdio"
     ? new StdioClientTransport({ ...upstream, stderr: "ignore", maxBufferSize: Math.min(upstream.maxBufferSize ?? maxMessage, maxMessage) })
@@ -123,19 +115,21 @@ async function connect(upstream: Upstream, timeout: number, client: Client, life
   }
 }
 
-export async function inspectManifest(config: GuardConfig, serverId: string, upstream: Upstream): Promise<Record<string, Record<string, string>>> {
+export async function inspectManifest(config: GuardConfig, serverId: string, upstream: Upstream, launchPolicy?: LaunchPolicy): Promise<Record<string, Record<string, string>>> {
   requireServer(config, serverId);
+  const authorized = authorizeUpstream(serverId, upstream, launchPolicy);
   const timeout = config.mcp_firewall.timeout_ms;
   const client = new Client({ name: "shieldmcp-manifest", version: "0.1.0" });
   try {
-    await connect(upstream, timeout, client);
+    await connect(authorized, timeout, client);
     const tools = await discoverTools(client, timeout);
     return {
       [serverId]: Object.fromEntries([...tools]
         .filter(([name]) => !blocked(config, serverId, name))
         .map(([name, tool]) => [name, hashTool(tool)])),
     };
-  } catch {
+  } catch (cause) {
+    if (cause instanceof LaunchAuthorizationError) throw cause;
     throw new Error("MCP manifest discovery failed");
   } finally {
     await client.close().catch(() => {});
@@ -146,6 +140,7 @@ export async function startProxy(downstream: Transport, options: ProxyOptions, l
   const { serverId, upstream, policy, aroundForward } = options;
   const config = GuardConfigSchema.parse(options.config);
   requireServer(config, serverId);
+  const authorized = authorizeUpstream(serverId, upstream, options.launchPolicy);
   const timeout = config.mcp_firewall.timeout_ms;
   const manifest = config.mcp_firewall.manifest;
   const pins = Object.hasOwn(manifest, serverId) ? manifest[serverId] : {};
@@ -288,11 +283,12 @@ export async function startProxy(downstream: Transport, options: ProxyOptions, l
   });
 
   try {
-    await connect(upstream, timeout, client, lifecycle, params => attempted.add(params));
+    await connect(authorized, timeout, client, lifecycle, params => attempted.add(params));
     lifecycle?.throwIfAborted();
     await server.connect(correlated(downstream, "downstream"));
-  } catch {
+  } catch (cause) {
     await close();
+    if (cause instanceof LaunchAuthorizationError) throw cause;
     throw new Error("ShieldMCP could not start the proxy");
   }
   return { close, closed };

@@ -2,6 +2,8 @@
 
 Scope covers all 17 findings in the [Track A review](TRACK_A_REVIEW.md) and the Gemini findings supplied for the final review. [Prior remediation report](TRACK_A_REMEDIATION.md) records the original fixes, dispositions, and earlier measurements. Track A is ready for code review subject to the local verification below. Production release gates remain open.
 
+The follow-up adds an explicit startup grant and denies untrusted upstreams locally. Production support for those upstreams still requires the [proposed isolated-session runner contract](TRACK_A_SANDBOX_SESSION_CONTRACT.md).
+
 ## Audit cross-reference
 
 The numbers in the second column refer to rows in the Track A review.
@@ -69,3 +71,9 @@ The compatible upgrade pins Vitest and V8 coverage at 4.1.12 and Vite at 6.4.6. 
 - **IDE maintainers** need to verify live Cursor, Claude Code and Codex launch migration and SSE authorization. Windows ACL behavior and non-Linux Git race behavior were outside local Linux verification.
 
 No external API contract changed. Local HTTP and SSE fixtures establish wrapper behavior. They do not establish production isolation or compatibility.
+
+## Pre-launch hardening verification
+
+The trusted-host and trusted-remote grants are in a separate launch policy. The wrapper now denies untrusted startup and discovery, even when an existing per-call sandbox endpoint is configured. Fixtures verified that missing or mismatched grants, a wrong executable digest, a symlink executable, and a changed pinned script never call the stdio transport's startup method or create the upstream marker. A matching grant created the same marker as a positive control. CLI fixtures covered a workspace-local grant and a changed environment sidecar.
+
+All 43 prior tests and four new tests passed with coverage on Node 20, 22, and 24. The standard suite, type checks, build, and offline tarball checks also passed. The tarball check exercised packaged default launch denial. The proposed isolated-session contract is ready for owner review. Shared wire types and live services were unchanged.

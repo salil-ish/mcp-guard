@@ -174,7 +174,7 @@ export async function readManaged(path: string, trusted = false, privateFile = f
       throw new CliError("Config changed while opening it.");
     }
     if (trusted) trustedOwner(opened.uid, opened.mode);
-    if (privateFile && process.geteuid && (opened.mode & 0o077)) throw new CliError("Upstream environment files must be private.");
+    if (privateFile && process.geteuid && (opened.mode & 0o077)) throw new CliError("Configuration file must be private.");
     const content = Buffer.alloc(info.size + 1);
     let offset = 0;
     while (offset < content.length) {

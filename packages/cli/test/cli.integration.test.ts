@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -10,6 +11,7 @@ import { hashTool } from "@shieldmcp/mcp-proxy";
 import { afterEach, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { tool } from "../../mcp-proxy/test/upstream.mjs";
+import { fixtureDigest, fixtureExecutable, trustedHost } from "../../mcp-proxy/test/launch-fixture.mjs";
 import { disposableRepo } from "./git-fixture.mjs";
 
 const cli = fileURLToPath(new URL("../dist/shieldmcp.js", import.meta.url));
@@ -24,6 +26,14 @@ function repo() {
   const fixtureRepo = disposableRepo();
   cleanup.push(fixtureRepo.dispose);
   return fixtureRepo;
+}
+
+async function launchFile(cwd: string, profile?: object) {
+  const directory = mkdtempSync(join(tmpdir(), "shieldmcp-test-launch-"));
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "launch.yaml");
+  writeFileSync(path, stringify(profile ?? await trustedHost("echo", cwd, [fixture])), { mode: 0o600 });
+  return ["--launch-policy", path];
 }
 
 function command(cwd: string, ...args: string[]) {
@@ -109,12 +119,13 @@ it("exposes MCP over stdio, checkpoints before forwarding and confirms rollback 
     allowed_servers: ["echo"], blocked_tools: ["hidden"], manifest: { echo: { echo: hashTool(tool) } },
   } }));
   const engine = await service((_req, res) => res.end(JSON.stringify({ decision: "ALLOW", findings: [] })));
-  const manifest = await command(root, "wrap", ...policyArgs, "--server", "echo", "--print-manifest", "--", process.execPath, fixture);
+  const launchArgs = await launchFile(root);
+  const manifest = await command(root, "wrap", ...policyArgs, ...launchArgs, "--server", "echo", "--print-manifest", "--", fixtureExecutable, fixture);
   expect(manifest.code).toBe(0);
   expect(JSON.parse(manifest.stdout)).toEqual({ echo: { echo: hashTool(tool) } });
   const transport = new StdioClientTransport({
     cwd: root, command: process.execPath,
-    args: [cli, "wrap", ...policyArgs, "--server", "echo", "--engine", engine, "--", process.execPath, fixture],
+    args: [cli, "wrap", ...policyArgs, ...launchArgs, "--server", "echo", "--engine", engine, "--", fixtureExecutable, fixture],
     stderr: "pipe",
   });
   let diagnostics = "";
@@ -172,11 +183,12 @@ it("allows recovery after a refused result and pauses after an unknown outcome",
     manifest: { echo: { echo: hashTool(tool) } }, timeout_ms: 600,
   } }));
   const engine = await service((_req, res) => res.end(JSON.stringify({ decision: "ALLOW", findings: [] })));
+  const launchArgs = await launchFile(root);
   const client = new Client({ name: "checkpoint-recovery", version: "1.0.0" });
   cleanup.push(() => client.close());
   await client.connect(new StdioClientTransport({
     cwd: root, command: process.execPath,
-    args: [cli, "wrap", ...policyArgs, "--server", "echo", "--engine", engine, "--", process.execPath, fixture],
+    args: [cli, "wrap", ...policyArgs, ...launchArgs, "--server", "echo", "--engine", engine, "--", fixtureExecutable, fixture],
   }));
   write(".git/index.lock", "fixture lock");
   try {
@@ -206,13 +218,13 @@ it("refuses an upstream cwd outside the workspace, including a symlink escape", 
   symlinkSync(outside.root, join(root, "outside"));
   for (const cwd of [outside.root, "outside"]) {
     const result = await command(root, "wrap", ...policyArgs, "--server", "echo", "--print-manifest",
-      "--cwd", cwd, "--", process.execPath, fixture);
+      "--cwd", cwd, "--", fixtureExecutable, fixture);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("must stay inside");
   }
   mkdirSync(join(root, "inside"));
-  const contained = await command(root, "wrap", ...policyArgs, "--server", "echo", "--print-manifest",
-    "--cwd", "inside", "--", process.execPath, fixture);
+  const contained = await command(root, "wrap", ...policyArgs, ...await launchFile(join(root, "inside")), "--server", "echo", "--print-manifest",
+    "--cwd", "inside", "--", fixtureExecutable, fixture);
   expect(contained.code).toBe(0);
 });
 
@@ -234,4 +246,46 @@ it("reports untracked diff coverage and requires staging in strict mode", async 
   git("add", "untracked");
   expect((await scan()).code).toBe(0);
   expect(payloads).toEqual([{ diff: expect.stringContaining("+outside-coverage") }]);
+});
+
+it("fails closed before launching or discovering an unauthorized workspace upstream", async () => {
+  const { root, write } = repo();
+  write("guard.config.yaml", "mode: monitor\nsandbox: { enabled: true }\nmcp_firewall: { allowed_servers: [echo] }\n");
+  const marker = join(root, "upstream-started");
+  const args = ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started")`];
+  const wrap = (...options: string[]) => command(root, "wrap", ...policyArgs, "--server", "echo",
+    ...options, "--", fixtureExecutable, ...args);
+  const untrusted = { version: 1, servers: { echo: { trust: "sandbox_required" } } };
+  const launchArgs = await launchFile(root, untrusted);
+  for (const extra of [[], ["--print-manifest"]]) {
+    const refused = await wrap(...launchArgs, ...extra);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("A verified isolated runner is unavailable");
+  }
+  write("workspace-launch.yaml", stringify(await trustedHost("echo", root, args)));
+  const workspaceGrant = await wrap("--launch-policy", join(root, "workspace-launch.yaml"), "--print-manifest");
+  expect(workspaceGrant.code).toBe(1);
+  expect(workspaceGrant.stderr).toContain("outside the workspace");
+  expect(readdirSync(root)).not.toContain("upstream-started");
+});
+
+it("refuses unpublished changes to an approved upstream environment file", async () => {
+  const { root, write } = repo();
+  write("guard.config.yaml", "mcp_firewall: { allowed_servers: [echo], blocked_tools: [hidden] }\n");
+  const envPath = join(root, "env.json");
+  write("env.json", '{"FIXTURE":"original"}');
+  const grant = await trustedHost("echo", root, [fixture]);
+  const launchArgs = await launchFile(root, {
+    ...grant,
+    servers: { echo: { ...grant.servers.echo, env_names: ["FIXTURE"], environment_file: {
+      path: envPath, sha256: await fixtureDigest(envPath),
+    } } },
+  });
+  const discover = () => command(root, "wrap", ...policyArgs, ...launchArgs, "--server", "echo", "--print-manifest",
+    "--upstream-env-file", envPath, "--", fixtureExecutable, fixture);
+  expect((await discover()).code).toBe(0);
+  write("env.json", '{"FIXTURE":"edited"}');
+  const refused = await discover();
+  expect(refused.code).toBe(1);
+  expect(refused.stderr).toContain("environment file does not match");
 });
